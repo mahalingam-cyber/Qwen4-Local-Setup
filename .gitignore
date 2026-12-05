@@ -6,4 +6,4 @@ __pycache__/
 .env
 models.ini
 thinking_payload.json
-qwen4ctl
+/qwen4ctl
