@@ -1,0 +1,8 @@
+*.gguf
+*.bin
+*.bak*
+*.log
+__pycache__/
+.env
+models.ini
+thinking_payload.json
