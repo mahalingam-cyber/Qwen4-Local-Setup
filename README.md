@@ -2,9 +2,9 @@
 
 # Qwen4-Local-Setup
 
-**v2.0 (`qwen4ctl`): Single-Binary Go Launcher + Universal Guard Proxy + `0-VRAM` Vision for `Qwen4-35B-A3B` (`65K` context) on an 8 GB VRAM / 24 GB RAM Laptop**
+**`qwen4ctl`: 100% Pure Go Single-Binary Launcher + Universal Guard Proxy + `0-VRAM` Vision for `Qwen4-35B-A3B` (`65K` context) on an 8 GB VRAM / 24 GB RAM Laptop**
 
-[![v2.0 Go Binary](https://img.shields.io/badge/v2.0-Go%20Binary%20(Zero%20Deps)-00ADD8.svg)](cmd/qwen4ctl/main.go)
+[![Pure Go](https://img.shields.io/badge/Go-1.22%2B%20(Zero%20Deps)-00ADD8.svg)](go.mod)
 [![AC Speed: 42.5 tok/s](https://img.shields.io/badge/AC%20Speed-42.5%20tok%2Fs-brightgreen.svg)](#verified-benchmarks)
 [![Coding Pass: 100%](https://img.shields.io/badge/Coding%20Pass-100%25-brightgreen.svg)](#verified-benchmarks)
 [![Corruption Hits: 0](https://img.shields.io/badge/Corruption%20Hits-0-blue.svg)](#verified-benchmarks)
@@ -17,7 +17,7 @@
 
 ## Key Highlights
 
-- **Single Zero-Dependency Go Binary (`qwen4ctl`):** Built with the Go 1.22+ standard library only (`go.mod` has zero external dependencies). Replaces fragile shell/Python wrappers with a fast, tested CLI and streaming SSE reverse proxy.
+- **100% Pure Go Single Binary (`qwen4ctl`):** Built exclusively with the Go 1.22+ standard library (`go.mod` has zero external dependencies).
 - **35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`42.5 tok/s` median TG on AC power** (`100.0%` coding pass rate, `0` corruption hits) without OOMing or thrashing swap by keeping the 20B Engram table lazily memory-mapped on NVMe SSD.
 - **0-VRAM Vision:** Offloads `mmproj-BF16.gguf` (903 MB) to system RAM via `--no-mmproj-offload`, adding **0 MiB** of VRAM overhead while preserving full multimodal support.
 - **Universal Coding-Agent Guard (`:4026`):** `qwen4ctl` embeds a streaming SSE reverse proxy (`internal/guard`) with `r.Context().Done()` upstream cancellation, **42K auto-compaction**, **depth-aware thinking budgets**, **tool-output trimming**, **3-strike loop breaking**, and **sampling hardening**.
@@ -55,23 +55,23 @@ flowchart LR
 
 All measurements below were recorded on the **8 GB RTX 5050 Laptop (`sm_120`) + Ryzen 7 260 (8C/16T) + 22.3 GiB RAM + NVMe SSD** baseline.
 
-### Throughput & Latency (`api-bench`)
+### Throughput & Latency (`./qwen4ctl api-bench`)
 
 | Workload / Milestone | Context | Prompt | TTFT | PP | TG Range / Median | VRAM Used | Source |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **v2.0 Go (`qwen4ctl`) 4K AC-Power** | 65K | 4K | **0.16s** (warm prefix) | 18,974–23,478 tok/s | **36.92–39.73 tok/s** | **6,933 MiB** | [`api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
+| **`qwen4ctl` 4K AC-Power** | 65K | 4K | **0.16s** (warm prefix) | 18,974–23,478 tok/s | **36.92–39.73 tok/s** | **6,933 MiB** | [`api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
 | **16K Peak Baseline** | 16K | 4K | — | — | **45.56 tok/s** peak | < 8 GiB | Tuned 16K sweep |
 | **80K 4K-Prompt (Text-Only)** | 80K | ~4K | 15.33s | 340.97 tok/s | **38.48 tok/s** med | 7,377 MiB | [`api_bench_20261204_151047.csv`](benchmarks/api_bench_20261204_151047.csv) |
 | **80K 4K-Prompt + 0-VRAM Vision** | 80K | ~4K | 14.55s | **359.62 tok/s** | **38.36 tok/s** med | 7,377 MiB | [`api_bench_20261204_153046.csv`](benchmarks/api_bench_20261204_153046.csv) |
 
-### Coding Quality & Corruption Canary (`quality-bench`)
+### Coding Quality & Go Test Suite (`quality_results.csv` & `go test ./...`)
 
-| Run Label | Stack | Thinking | Temp | Pass Rate | Canary Exact Lines | Corruption Hits | Median TG | Source |
-|---|---|---|---:|---:|---:|---:|---:|---|
-| **`v2_go_ac` (AC power)** | **`qwen4ctl` v2.0** | `off` | `0.2` | **100.0%** (`12/12`) | **100%** | **0** | **42.5 tok/s** | [`quality_results.csv`](benchmarks/quality_results.csv) |
-| `v2_go_verify` | `qwen4ctl` v2.0 | `off` | `0.2` | **100.0%** (`12/12`) | **100%** | **0** | 36.9 tok/s | [`quality_results.csv`](benchmarks/quality_results.csv) |
-| `guard_verify` | v1 Python guard | `off` | `0.2` | **100.0%** (`12/12`) | **100%** | **0** | 36.5 tok/s | [`quality_results.csv`](benchmarks/quality_results.csv) |
-| `baseline_min005_t02` | v1 direct | `off` | `0.2` | **96.7%** (`29/30`) | **100%** | **0** | 41.5 tok/s | [`quality_results.csv`](benchmarks/quality_results.csv) |
+| Run Label | Thinking | Temp | Pass Rate | Canary Exact Lines | Corruption Hits | Median TG | Source |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`v2_go_ac` (AC power)** | `off` | `0.2` | **100.0%** (`12/12`) | **100%** | **0** | **42.5 tok/s** | [`quality_results.csv`](benchmarks/quality_results.csv) |
+| `v2_go_verify` | `off` | `0.2` | **100.0%** (`12/12`) | **100%** | **0** | 36.9 tok/s | [`quality_results.csv`](benchmarks/quality_results.csv) |
+
+All Go packages (`internal/hardware`, `internal/preset`, `internal/guard`) are verified offline via `go test -v ./...`.
 
 ---
 
@@ -84,7 +84,7 @@ All measurements below were recorded on the **8 GB RTX 5050 Laptop (`sm_120`) + 
 3. **Physical Core Pinning (`CPU_MASK=auto` via `lscpu -e=CPU,CORE`)**
    Selects one primary thread per physical core (reserving a core for OS/GPU/NVMe IRQs), eliminating SMT contention during CPU MoE and AVX-512 matmuls.
 4. **3-Bit Code Reliability (`DRY=0`, `min_p=0.05`, `temp=0.2` on tool turns)**
-   Disabling DRY repetition penalties prevents 3-bit quants from dropping `'0'` or `';'` tokens in code (`0` corruption hits in `quality-bench`).
+   Disabling DRY repetition penalties prevents 3-bit quants from dropping `'0'` or `';'` tokens in code (`0` corruption hits).
 5. **0-VRAM Vision (`--no-mmproj-offload`)**
    Loads `mmproj-BF16.gguf` into system RAM instead of VRAM, preserving the full MoE cache budget on 8 GB GPUs.
 6. **Universal Go Guard Proxy (`internal/guard`)**
@@ -107,7 +107,7 @@ All measurements below were recorded on the **8 GB RTX 5050 Laptop (`sm_120`) + 
 
 ## Quickstart & CLI Reference
 
-**Requirements:** Go **1.22+** (zero external Go modules), CUDA Toolkit, and `python3` (for `quality-bench`).
+**Requirements:** Go **1.22+** (zero external Go modules) and CUDA Toolkit.
 
 ```bash
 git clone https://github.com/<your-username>/Qwen4-Local-Setup.git
@@ -129,9 +129,6 @@ make build
 ./qwen4ctl run
 ```
 
-> [!NOTE]
-> `qwen4.sh` remains in the repository as a zero-compile Bash fallback.
-
 <details>
 <summary><strong><code>qwen4ctl</code> CLI & Test Reference</strong></summary>
 
@@ -141,13 +138,12 @@ make build
 | `./qwen4ctl probe` | Preflight check, generate `models.ini`, and print resolved `llama-server` command |
 | `./qwen4ctl watch` | Live 2s terminal + CSV monitor (decode tok/s, RAM, swap, VRAM, SM clock, temp) |
 | `./qwen4ctl api-bench` | 1 warm-up + 5 measured 4K streaming runs with background GPU sampling (logs CSV) |
-| `./qwen4ctl quality-bench` | Run `qwen4_quality.py` unit-tested coding tasks + corruption canary against live server |
 | `./qwen4ctl telemetry` | One-shot snapshot of GPU, RAM, and `llama-server` `/metrics` |
 | `./qwen4ctl health` | Query `/health` on `127.0.0.1:4026` |
 | `./qwen4ctl install` | Clone/update mainline `llama.cpp` and build `llama-server`, `llama-bench`, `llama-cli` |
 | `./qwen4ctl download` | Download `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ3_XXS`) |
 | `./qwen4ctl download-vision` | Download `mmproj-BF16.gguf` for 0-VRAM CPU vision |
-| `make test` | Run `go test -v -race ./...` across `hardware`, `preset`, and `guard` |
+| `go test -v ./...` | Run all Go unit tests (`hardware`, `preset`, `guard`) |
 
 </details>
 
