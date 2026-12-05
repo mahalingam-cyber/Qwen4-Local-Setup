@@ -2,7 +2,7 @@
 
 # Qwen4-Local-Setup
 
-**v3.0 (`qwen4ctl`): 100% Pure Go Single-Binary Launcher, Self-Healing Guard Proxy, Live Dashboard, Project Memory & MCP Telemetry for `Qwen4-35B-A3B` (`65K` context) on 8 GB VRAM / 24 GB RAM**
+**v3.0 (Pure Go): `qwen4ctl` Single-Binary Launcher, Self-Healing Guard Proxy, Live Dashboard, Project Memory & MCP Telemetry for `Qwen4-35B-A3B` (`65K` context) on 8 GB VRAM / 24 GB RAM**
 
 [![v3.0 Pure Go](https://img.shields.io/badge/v3.0-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
 [![AC Speed: 42.5 tok/s](https://img.shields.io/badge/AC%20Speed-42.5%20tok%2Fs-brightgreen.svg)](#verified-benchmarks)
@@ -15,16 +15,17 @@
 
 ---
 
-## Key Highlights (v3.0)
+## Key Highlights (v3.0 Pure Go)
 
 - **100% Pure Go Single Binary (`qwen4ctl`):** Built exclusively with the Go 1.22+ standard library (`go.mod` has zero external dependencies).
 - **35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`42.5 tok/s` median TG on AC power** (`100.0%` coding pass rate, `0` corruption hits) using NVMe SSD lazy Engram (`mmap`) + dynamic VRAM MoE caching.
 - **0-VRAM Vision:** Offloads `mmproj-BF16.gguf` (903 MB) to system RAM via `--no-mmproj-offload`, adding **0 MiB** of VRAM overhead.
-- **Embedded Live Control Dashboard (`:4026/dashboard`):** Single-file dark-mode UI (`//go:embed`) with 2s live KPIs, `<canvas>` rolling sparklines, runtime `guard_enabled` / `compact_at` controls, 1-click model switching, and a 50-event guard feed.
-- **Self-Healing Tool-Call Validator:** Inspects non-streaming `tool_calls[].function.arguments` with `json.Valid` and performs one automatic `temperature=0.1` retry if malformed JSON occurs (`GUARD_SELF_HEAL=1`), with zero buffering delay on SSE streams.
-- **Persistent Project Memory (`~/.cache/qwen4-memory`):** Saves compacted summaries per workspace and restores `[Restored Project Memory]` on new sessions (< 7 days old), manageable via `qwen4ctl memory list|clear`.
-- **Optional Hybrid Cloud Escalation:** Disabled by default; escalates a single turn only on `"model": "cloud-escalate"` or 3-strike loop break when `CLOUD_API_URL` and `CLOUD_API_KEY` are set.
-- **Systemd User Service & Built-In MCP (`POST /mcp`):** Run as a background daemon via `qwen4ctl service install|start|stop|status|logs` and expose `get_runtime_health` over JSON-RPC 2.0 at `http://127.0.0.1:4026/mcp`.
+- **Live Web Control Dashboard (`http://127.0.0.1:4026/dashboard`):** Single-file dark-mode UI (`//go:embed`) polling `GET /api/guard/status` every 2s, with `<canvas>` rolling sparklines, runtime `guard_enabled` / `compact_at` controls (`POST /api/guard/config`), 1-click router model switching, and a 50-event guard feed.
+- **Self-Healing Tool-Call Validator:** Inspects non-streaming `tool_calls[].function.arguments` with `json.Valid` and automatically retries malformed tool-call JSON once at `temperature=0.1`, with zero buffering delay on SSE streams.
+- **Persistent Project Memory (`qwen4ctl memory list|clear`):** Saves compacted summaries per workspace under `~/.cache/qwen4-memory` and restores `[Restored Project Memory]` on new sessions (< 7 days old).
+- **Systemd User Service (`qwen4ctl service install|start|stop|status|logs`):** Installs and manages `qwen4ctl.service` as a background daemon under `systemd --user`.
+- **MCP Server Endpoint (`POST http://127.0.0.1:4026/mcp`):** Built-in MCP JSON-RPC 2.0 endpoint exposing `get_runtime_health` (VRAM, RAM, Swap, active model, `tok/s`, context depth, and guard stats).
+- **Optional Cloud Escalation:** Disabled by default; opt in via `CLOUD_API_URL` / `CLOUD_API_KEY` / `CLOUD_MODEL` (`CLOUD_ON_LOOP=true`) to escalate a single turn on `"model": "cloud-escalate"` or 3-strike loop break.
 
 ---
 
@@ -33,9 +34,9 @@
 ```mermaid
 flowchart LR
     A["Coding Agent<br/>(OpenCode / Cline / Aider / Hermes / Claude Code)"] -->|"http://127.0.0.1:4026/v1<br/>Model: Qwen 4 - 35B"| G
-    A -.->|"Browser UI: /dashboard<br/>MCP JSON-RPC: POST /mcp"| G
+    A -.->|"Web UI: /dashboard<br/>MCP: POST /mcp"| G
 
-    subgraph G["qwen4ctl (:4026 — Go Guard Proxy, stdlib only)"]
+    subgraph G["qwen4ctl (:4026 — Pure Go Guard Proxy, stdlib only)"]
         G1["Sanitizer + Self-Healing Tool Validator<br/>(reasoning_effort, max_tokens, JSON retry)"]
         G2["42K Auto-Compaction + Project Memory<br/>(& >12K Tool-Output Trimming)"]
         G3["Depth Thinking Budget (8196 -> 4096 -> 2048)<br/>+ 3-Strike Loop Breaker"]
@@ -64,6 +65,7 @@ All measurements below were recorded on the **8 GB RTX 5050 Laptop (`sm_120`) + 
 
 | Workload / Milestone | Context | Prompt | TTFT | PP | TG Range / Median | VRAM Used | Source |
 |---|---:|---:|---:|---:|---:|---:|---|
+| **v3.0 Post-Reboot (`fac2b15` + `vm.swappiness=10`)** | 65K | 4K | **0.16s–0.18s** (warm) | 21,153–23,926 tok/s | **38.49 tok/s** med / **39.48 tok/s** peak | **7,037 MiB** | [`api_bench_20261205_224004.csv`](benchmarks/api_bench_20261205_224004.csv) |
 | **`qwen4ctl` 4K AC-Power** | 65K | 4K | **0.16s** (warm prefix) | 18,974–23,478 tok/s | **36.92–39.73 tok/s** | **6,933 MiB** | [`api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
 | **16K Peak Baseline** | 16K | 4K | — | — | **45.56 tok/s** peak | < 8 GiB | Tuned 16K sweep |
 | **80K 4K-Prompt (Text-Only)** | 80K | ~4K | 15.33s | 340.97 tok/s | **38.48 tok/s** med | 7,377 MiB | [`api_bench_20261204_151047.csv`](benchmarks/api_bench_20261204_151047.csv) |
@@ -80,14 +82,20 @@ All Go packages (`internal/hardware`, `internal/preset`, `internal/guard`, `inte
 
 ---
 
-## Engineering Rationale ("Why Every Setting Matters")
+## Engineering Rationale & OS Tuning Tips
 
 1. **NVMe SSD Lazy Engram (`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`)** — Leaves cold embedding pages on NVMe SSD instead of locking 20+ GB into RAM.
-2. **Empirical MoE Cache + CPU Share (`--moe-cache-mib 3450 --moe-cache-cpu-share 0.95`)** — Keeps hot MoE experts in VRAM (clamped dynamically with `>= 512 MiB` headroom) and computes cold misses on CPU.
-3. **Physical Core Pinning (`CPU_MASK=auto` via `lscpu -e=CPU,CORE`)** — Eliminates SMT contention during CPU MoE and AVX-512 matmuls.
-4. **3-Bit Code Reliability (`DRY=0`, `min_p=0.05`, `temp=0.2` on tool turns + Self-Healing Validator)** — Prevents `'0'`/`.`;`` token drops and retries malformed tool-call JSON once at `temp=0.1`.
-5. **0-VRAM Vision (`--no-mmproj-offload`)** — Loads `mmproj-BF16.gguf` into system RAM instead of VRAM.
-6. **Persistent Memory + MCP Telemetry** — Preserves compacted project context across sessions and exposes `get_runtime_health` at `POST /mcp`.
+2. **OS Tuning (`vm.swappiness=10`)** — Prevents the Linux kernel from aggressively swapping out `mmap`-backed Engram pages and active workspace caches under 22–24 GB RAM:
+   ```bash
+   sudo sysctl -w vm.swappiness=10
+   # Persist across reboots:
+   echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-qwen4.conf
+   ```
+3. **Empirical MoE Cache + CPU Share (`--moe-cache-mib 3450 --moe-cache-cpu-share 0.95`)** — Keeps hot MoE experts in VRAM (clamped dynamically with `>= 512 MiB` headroom) and computes cold misses on CPU.
+4. **Physical Core Pinning (`CPU_MASK=auto` via `lscpu -e=CPU,CORE`)** — Eliminates SMT contention during CPU MoE and AVX-512 matmuls.
+5. **3-Bit Code Reliability (`DRY=0`, `min_p=0.05`, `temp=0.2` on tool turns + Self-Healing Validator)** — Prevents `'0'`/`.`;`` token drops and retries malformed tool-call JSON once at `temp=0.1`.
+6. **0-VRAM Vision (`--no-mmproj-offload`)** — Loads `mmproj-BF16.gguf` into system RAM instead of VRAM.
+7. **Persistent Memory + MCP Telemetry** — Preserves compacted project context across sessions and exposes `get_runtime_health` at `POST /mcp`.
 
 ---
 
@@ -145,10 +153,10 @@ make build
 | `go test -v ./...` | Run all Go unit tests (`hardware`, `preset`, `guard`, `memory`, `service`) |
 
 **Built-in HTTP / MCP Endpoints on `:4026`:**
-- `GET /dashboard` — Embedded dark-mode Live Control Dashboard
-- `GET /api/guard/status` — Live JSON telemetry (Guard stats, GPU, RAM/Swap, tok/s)
-- `POST /api/guard/config` — Runtime update of `guard_enabled` (`bool`) and `compact_at` (`16000..60000`)
-- `POST /mcp` — MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call` → `get_runtime_health`)
+- `GET http://127.0.0.1:4026/dashboard` — Embedded dark-mode Live Control Dashboard
+- `GET http://127.0.0.1:4026/api/guard/status` — Live JSON telemetry (Guard stats, GPU, RAM/Swap, tok/s)
+- `POST http://127.0.0.1:4026/api/guard/config` — Runtime update of `guard_enabled` (`bool`) and `compact_at` (`16000..60000`)
+- `POST http://127.0.0.1:4026/mcp` — MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call` → `get_runtime_health`)
 
 **Optional v3.0 Env Vars:**
 - `GUARD_SELF_HEAL=1` (default `1`) — Retry once at `temp=0.1` on invalid tool-call JSON
