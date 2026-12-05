@@ -1,0 +1,217 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Config holds all runtime paths, server ports, and Qwen4 tuning knobs.
+type Config struct {
+	HomeDir       string
+	ScriptDir     string
+	LlamaRoot     string
+	LlamaBuild    string
+	Bin           string
+	BenchBin      string
+	ModelDir      string
+	ModelsGuffDir string
+	Model         string
+	ModelName     string
+	BenchLogDir   string
+	RouterDir     string
+	PresetFile    string
+	RouterAutoload bool
+
+	Host           string
+	Port           int
+	Guard          bool
+	UpstreamPort   int
+	GuardCompactAt int
+	APIKey         string
+	Parallel       int
+	Timeout        int
+	LogFile        string
+	Metrics        bool
+
+	Ctx              int
+	Threads          int
+	ThreadsBatch     int
+	Batch            int
+	Ubatch           int
+	KVTypeK          string
+	KVTypeV          string
+	KVUnified        bool
+	CtxCheckpoints   int
+	NGL              int
+	CPUMoE           bool
+	NCpuMoE          string
+	MoECacheMiB      int
+	MoECacheCPUShare string
+	LazyEngram       bool
+	EngramCPU        bool
+	OverrideTensor   string
+
+	CachePrompt  bool
+	CacheReuse   int
+	CacheRAMMiB  int
+	ContBatching bool
+	OpOffload    bool
+	Poll         int
+	CPUMask      string
+	CPUMaskBatch string
+	CPUStrict    int
+
+	Vision        bool
+	MMProj        string
+	MMProjOffload bool
+	IncludeVision bool
+
+	Temp            string
+	MinP            string
+	TopP            string
+	TopK            string
+	RepeatPenalty   string
+	PresencePenalty string
+	DryMultiplier   string
+	ReasoningFormat string
+	ReasoningBudget int
+	NPredict        int
+	SmallSpecType   string
+
+	CUDAArch         string
+	CUDAFAAllQuants  string
+	BuildJobs        int
+	ConfirmKill      bool
+	QualityPy        string
+}
+
+// DefaultConfig loads configuration from environment variables with portable $HOME defaults.
+func DefaultConfig() Config {
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = os.Getenv("HOME")
+	}
+	exe, _ := os.Executable()
+	scriptDir := filepath.Dir(exe)
+	if wd, err := os.Getwd(); err == nil {
+		if _, err := os.Stat(filepath.Join(wd, "qwen4_quality.py")); err == nil {
+			scriptDir = wd
+		}
+	}
+
+	llamaRoot := envStr("QWEN4_LLAMA_ROOT", filepath.Join(home, "llama.cpp-qwen4"))
+	llamaBuild := envStr("QWEN4_LLAMA_BUILD", filepath.Join(llamaRoot, "build"))
+	bin := envStr("QWEN4_BIN", filepath.Join(llamaBuild, "bin", "llama-server"))
+	benchBin := envStr("QWEN4_BENCH", filepath.Join(filepath.Dir(bin), "llama-bench"))
+	routerDir := envStr("ROUTER_DIR", filepath.Join(home, ".cache", "qwen4-router"))
+
+	temp := envStr("TEMP", "0.6")
+	if _, err := strconv.ParseFloat(temp, 64); err != nil {
+		temp = envStr("QWEN4_TEMP", "0.6")
+	}
+
+	return Config{
+		HomeDir:        home,
+		ScriptDir:      scriptDir,
+		LlamaRoot:      llamaRoot,
+		LlamaBuild:     llamaBuild,
+		Bin:            bin,
+		BenchBin:       benchBin,
+		ModelDir:       envStr("MODEL_DIR", filepath.Join(home, "models", "Qwen4-35B-A3B-UD-IQ3_XXS")),
+		ModelsGuffDir:  envStr("MODELS_GUFF_DIR", filepath.Join(home, "models", "models-guff")),
+		Model:          os.Getenv("MODEL"),
+		ModelName:      envStr("MODEL_NAME", "Qwen 4 - 35B"),
+		BenchLogDir:    envStr("BENCH_LOG_DIR", filepath.Join(home, ".cache", "qwen4-bench")),
+		RouterDir:      routerDir,
+		PresetFile:     envStr("PRESET_FILE", filepath.Join(routerDir, "models.ini")),
+		RouterAutoload: envBool("ROUTER_AUTOLOAD", true),
+
+		Host:           envStr("HOST", "127.0.0.1"),
+		Port:           envInt("PORT", 4026),
+		Guard:          envBool("GUARD", true),
+		UpstreamPort:   envInt("UPSTREAM_PORT", 4027),
+		GuardCompactAt: envInt("GUARD_COMPACT_AT", 42000),
+		APIKey:         os.Getenv("QWEN4_API_KEY"),
+		Parallel:       envInt("PARALLEL", 1),
+		Timeout:        envInt("TIMEOUT", 600),
+		LogFile:        os.Getenv("LOG_FILE"),
+		Metrics:        envBool("METRICS", true),
+
+		Ctx:              envInt("CTX", 65000),
+		Threads:          envInt("THREADS", 6),
+		ThreadsBatch:     envInt("THREADS_BATCH", 12),
+		Batch:            envInt("BATCH", 2048),
+		Ubatch:           envInt("UBATCH", 512),
+		KVTypeK:          envStr("KV_TYPE_K", "q8_0"),
+		KVTypeV:          envStr("KV_TYPE_V", "q4_0"),
+		KVUnified:        envBool("KV_UNIFIED", true),
+		CtxCheckpoints:   envInt("CTX_CHECKPOINTS", 16),
+		NGL:              envInt("NGL", 99),
+		CPUMoE:           envBool("CPU_MOE", true),
+		NCpuMoE:          os.Getenv("N_CPU_MOE"),
+		MoECacheMiB:      envInt("MOE_CACHE_MIB", 3450),
+		MoECacheCPUShare: envStr("MOE_CACHE_CPU_SHARE", "0.95"),
+		LazyEngram:       envBool("LAZY_ENGRAM", true),
+		EngramCPU:        envBool("ENGRAM_CPU", true),
+		OverrideTensor:   os.Getenv("OVERRIDE_TENSOR"),
+
+		CachePrompt:  envBool("CACHE_PROMPT", true),
+		CacheReuse:   envInt("CACHE_REUSE", 256),
+		CacheRAMMiB:  envInt("CACHE_RAM_MIB", 1536),
+		ContBatching: envBool("CONT_BATCHING", true),
+		OpOffload:    envBool("OP_OFFLOAD", true),
+		Poll:         envInt("POLL", 100),
+		CPUMask:      envStr("CPU_MASK", "auto"),
+		CPUMaskBatch: envStr("CPU_MASK_BATCH", "0xFFFF"),
+		CPUStrict:    envInt("CPU_STRICT", 1),
+
+		Vision:        envBool("VISION", true),
+		MMProj:        os.Getenv("MMPROJ"),
+		MMProjOffload: envBool("MMPROJ_OFFLOAD", false),
+		IncludeVision: envBool("INCLUDE_VISION", false),
+
+		Temp:            temp,
+		MinP:            envStr("MIN_P", "0.05"),
+		TopP:            envStr("TOP_P", "0.95"),
+		TopK:            envStr("TOP_K", "20"),
+		RepeatPenalty:   envStr("REPEAT_PENALTY", "1.0"),
+		PresencePenalty: envStr("PRESENCE_PENALTY", "0.0"),
+		DryMultiplier:   envStr("DRY_MULTIPLIER", "0.0"),
+		ReasoningFormat: envStr("REASONING_FORMAT", "auto"),
+		ReasoningBudget: envInt("REASONING_BUDGET", 8196),
+		NPredict:        envInt("N_PREDICT", 24576),
+		SmallSpecType:   envStr("SMALL_SPEC_TYPE", "ngram-mod"),
+
+		CUDAArch:        envStr("CUDA_ARCH", "native"),
+		CUDAFAAllQuants: envStr("CUDA_FA_ALL_QUANTS", "ON"),
+		BuildJobs:       envInt("BUILD_JOBS", 16),
+		ConfirmKill:     envBool("CONFIRM_KILL", false),
+		QualityPy:       envStr("QUALITY_PY", filepath.Join(scriptDir, "qwen4_quality.py")),
+	}
+}
+
+func envStr(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envBool(k string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+}

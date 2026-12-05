@@ -1,0 +1,294 @@
+package guard
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mockUpstream struct {
+	mu       sync.Mutex
+	captured []map[string]any
+	paths    []string
+	canceled chan struct{}
+}
+
+func newMockUpstream() (*mockUpstream, *httptest.Server) {
+	m := &mockUpstream{
+		canceled: make(chan struct{}, 4),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.paths = append(m.paths, r.Method+" "+r.URL.Path)
+		m.mu.Unlock()
+
+		if r.URL.Path == "/health" || r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+
+		m.mu.Lock()
+		m.captured = append(m.captured, obj)
+		m.mu.Unlock()
+
+		if obj["stream"] == true {
+			if msgs, ok := obj["messages"].([]any); ok && len(msgs) > 0 {
+				if m0, ok := msgs[0].(map[string]any); ok && m0["content"] == "hang-until-cancel" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					<-r.Context().Done()
+					select {
+					case m.canceled <- struct{}{}:
+					default:
+					}
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "compacted summary"}},
+			},
+		})
+	}))
+	return m, srv
+}
+
+func postJSON(t *testing.T, url string, payload any) (int, []byte) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	resp, err := http.Post(url, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("POST %s failed: %v", url, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
+	m, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 65000, 42000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// <25K -> 8196, reasoning_effort="max" -> "xhigh", max_tokens clamped
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":            "Qwen 4 - 35B",
+		"reasoning_effort": "max",
+		"max_tokens":       90000,
+		"messages":         []map[string]any{{"role": "user", "content": "hello"}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	req0 := m.captured[0]
+	if req0["reasoning_effort"] != "xhigh" {
+		t.Fatalf("expected xhigh, got %v", req0["reasoning_effort"])
+	}
+	if mt := int(req0["max_tokens"].(float64)); mt > 65000-512 {
+		t.Fatalf("max_tokens not clamped: %d", mt)
+	}
+	ctk := req0["chat_template_kwargs"].(map[string]any)
+	if int(ctk["thinking_budget_tokens"].(float64)) != 8196 {
+		t.Fatalf("expected 8196 budget, got %v", ctk["thinking_budget_tokens"])
+	}
+
+	// 25K..45K -> 4096
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("x", 102000)}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	ctk = m.captured[1]["chat_template_kwargs"].(map[string]any)
+	if int(ctk["thinking_budget_tokens"].(float64)) != 4096 {
+		t.Fatalf("expected 4096 budget, got %v", ctk["thinking_budget_tokens"])
+	}
+
+	// >45K -> 2048
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("y", 160000)}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	ctk = m.captured[2]["chat_template_kwargs"].(map[string]any)
+	if int(ctk["thinking_budget_tokens"].(float64)) != 2048 {
+		t.Fatalf("expected 2048 budget, got %v", ctk["thinking_budget_tokens"])
+	}
+}
+
+func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
+	m, up := newMockUpstream()
+	defer up.Close()
+
+	g, _ := New(up.URL, 65000, 42000)
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// Historical tool truncation + tool-turn sampling
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":       "Qwen 4 - 35B",
+		"temperature": 0.7,
+		"messages": []map[string]any{
+			{"role": "user", "content": "run"},
+			{"role": "tool", "content": strings.Repeat("A", 15000)},
+			{"role": "assistant", "content": "next"},
+			{"role": "tool", "content": strings.Repeat("B", 200)},
+		},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	msgs := m.captured[0]["messages"].([]any)
+	oldTool := msgs[1].(map[string]any)["content"].(string)
+	if !strings.Contains(oldTool, ToolTrimMarker) || len(oldTool) >= 9000 {
+		t.Fatalf("tool output not trimmed properly: len=%d", len(oldTool))
+	}
+	if m.captured[0]["temperature"] != 0.2 || m.captured[0]["min_p"] != 0.05 {
+		t.Fatalf("expected tool sampling (0.2, 0.05), got (%v, %v)", m.captured[0]["temperature"], m.captured[0]["min_p"])
+	}
+
+	// Auto-compaction > 42K
+	m.captured = nil
+	bigMsgs := []map[string]any{{"role": "system", "content": "sys"}}
+	for i := 0; i < 6; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 26000)})
+	}
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": bigMsgs,
+	})
+	if st != 200 || len(m.captured) != 2 {
+		t.Fatalf("expected compaction + main call (2), got status=%d count=%d", st, len(m.captured))
+	}
+	compMsg := m.captured[1]["messages"].([]any)[1].(map[string]any)["content"].(string)
+	if !strings.Contains(compMsg, "[Context Compacted Summary]") {
+		t.Fatalf("expected compacted summary, got %q", compMsg)
+	}
+
+	// 3-strike loop breaker
+	m.captured = nil
+	tc := []map[string]any{{"function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`}}}
+	loopMsgs := []map[string]any{
+		{"role": "user", "content": "fix"},
+		{"role": "assistant", "tool_calls": tc},
+		{"role": "tool", "content": "err"},
+		{"role": "assistant", "tool_calls": tc},
+		{"role": "tool", "content": "err"},
+		{"role": "assistant", "tool_calls": tc},
+		{"role": "tool", "content": "err"},
+	}
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": loopMsgs,
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	outMsgs := m.captured[0]["messages"].([]any)
+	lastMsg := outMsgs[len(outMsgs)-1].(map[string]any)
+	if lastMsg["role"] != "system" || !strings.Contains(lastMsg["content"].(string), LoopReminder) {
+		t.Fatalf("expected loop reminder system message, got %+v", lastMsg)
+	}
+}
+
+func TestGuard_SmallModelAndSSEAndCancel(t *testing.T) {
+	m, up := newMockUpstream()
+	defer up.Close()
+
+	g, _ := New(up.URL, 65000, 42000)
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// Small model untouched
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":            "Spark X - 4B",
+		"reasoning_effort": "max",
+		"messages":         []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if st != 200 || m.captured[0]["reasoning_effort"] != "max" {
+		t.Fatalf("expected small model untouched, got %+v", m.captured[0])
+	}
+	if _, hasCTK := m.captured[0]["chat_template_kwargs"]; hasCTK {
+		t.Fatalf("did not expect chat_template_kwargs on small model")
+	}
+
+	// Passthrough /health and /v1/models
+	for _, p := range []string{"/health", "/v1/models"} {
+		resp, err := http.Get(gs.URL + p)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// SSE streaming passthrough
+	st, raw := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "stream"}},
+	})
+	if st != 200 || !strings.Contains(string(raw), "data: [DONE]") {
+		t.Fatalf("SSE failed: st=%d raw=%q", st, string(raw))
+	}
+
+	// Context cancellation propagates to upstream
+	ctx, cancel := context.WithCancel(context.Background())
+	body, _ := json.Marshal(map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hang-until-cancel"}},
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gs.URL+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	_, _ = resp.Body.Read(buf)
+	cancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-m.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream did not observe context cancellation")
+	}
+}

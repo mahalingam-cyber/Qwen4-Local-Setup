@@ -1,0 +1,451 @@
+package guard
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	ToolTrimThreshold = 12000
+	ToolTrimEdge      = 4000
+	ToolTrimMarker    = "\n[...truncated by qwen4_guard...]\n"
+	LoopReminder      = "Stop repeating the same failing tool call; inspect the error and try a different approach."
+)
+
+// Guard tracks loop history and proxies requests to llama-server.
+type Guard struct {
+	UpstreamURL *url.URL
+	CtxLimit    int
+	CompactAt   int
+	Client      *http.Client
+	Proxy       *httputil.ReverseProxy
+
+	loopMu      sync.Mutex
+	loopHistory map[string][]string
+}
+
+// New creates a Guard reverse proxy targeting upstreamBaseURL (e.g. http://127.0.0.1:4027)
+// with Proxy: nil to guarantee direct localhost communication regardless of HTTP_PROXY.
+func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
+	u, err := url.Parse(upstreamBaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream url: %w", err)
+	}
+	transport := &http.Transport{
+		Proxy: nil, // Bypass system HTTP_PROXY/HTTPS_PROXY for localhost
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 600 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   120 * time.Second,
+	}
+	g := &Guard{
+		UpstreamURL: u,
+		CtxLimit:    ctxLimit,
+		CompactAt:   compactAt,
+		Client:      client,
+		loopHistory: make(map[string][]string),
+	}
+
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.Transport = transport
+	rp.FlushInterval = -1 // Flush SSE chunks immediately
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Host = u.Host
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if r.Context().Err() != nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": fmt.Sprintf("guard upstream error: %v", err),
+				"type":    "guard_error",
+			},
+		})
+	}
+	g.Proxy = rp
+	return g, nil
+}
+
+// ServeHTTP handles incoming HTTP requests, applying guard rules only on POST /v1/chat/completions.
+func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && r.Body != nil {
+		raw, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err == nil && len(raw) > 0 {
+			var body map[string]any
+			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
+				g.ApplyRules(r.Context(), body)
+				if updated, err := json.Marshal(body); err == nil {
+					raw = updated
+				}
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			r.ContentLength = int64(len(raw))
+			r.Header.Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+		} else {
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+	}
+	g.Proxy.ServeHTTP(w, r)
+}
+
+// IsQwen4Model returns true for empty model or Qwen 4 variants.
+func IsQwen4Model(modelName string) bool {
+	norm := strings.ToLower(strings.TrimSpace(modelName))
+	if norm == "" {
+		return true
+	}
+	return norm == "qwen 4 - 35b" || strings.HasPrefix(norm, "qwen 4") || strings.HasPrefix(norm, "qwen4")
+}
+
+// EstimateTokens estimates token count using len(json)/3.4.
+func EstimateTokens(messages []any, tools any) int {
+	payload := map[string]any{"messages": messages}
+	if tools != nil {
+		payload["tools"] = tools
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 1
+	}
+	est := int(float64(len(raw)) / 3.4)
+	if est < 1 {
+		return 1
+	}
+	return est
+}
+
+// TrimToolOutputs middle-truncates historical role=="tool" messages (excluding last 2 messages) > 12000 chars.
+func TrimToolOutputs(messages []any) {
+	cutoff := len(messages) - 2
+	if cutoff < 0 {
+		cutoff = 0
+	}
+	for i := 0; i < cutoff; i++ {
+		m, ok := messages[i].(map[string]any)
+		if !ok || m["role"] != "tool" {
+			continue
+		}
+		switch content := m["content"].(type) {
+		case string:
+			if len(content) > ToolTrimThreshold {
+				m["content"] = content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:]
+			}
+		case []any:
+			for _, p := range content {
+				part, ok := p.(map[string]any)
+				if !ok || part["type"] != "text" {
+					continue
+				}
+				if txt, ok := part["text"].(string); ok && len(txt) > ToolTrimThreshold {
+					part["text"] = txt[:ToolTrimEdge] + ToolTrimMarker + txt[len(txt)-ToolTrimEdge:]
+				}
+			}
+		}
+	}
+}
+
+func toolCallSig(m map[string]any) string {
+	tcs, ok := m["tool_calls"].([]any)
+	if !ok || len(tcs) == 0 {
+		return ""
+	}
+	norm := make([][2]any, 0, len(tcs))
+	for _, item := range tcs {
+		tc, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, _ := tc["function"].(map[string]any)
+		if fn == nil {
+			norm = append(norm, [2]any{"", ""})
+			continue
+		}
+		norm = append(norm, [2]any{fn["name"], fn["arguments"]})
+	}
+	raw, _ := json.Marshal(norm)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// CheckAndBreakLoop detects >=3 consecutive identical tool calls and injects a system reminder.
+func (g *Guard) CheckAndBreakLoop(messages []any) []any {
+	var sigs []string
+	for _, item := range messages {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "assistant" {
+			continue
+		}
+		if sig := toolCallSig(m); sig != "" {
+			sigs = append(sigs, sig)
+		}
+	}
+	consec := 0
+	if len(sigs) > 0 {
+		last := sigs[len(sigs)-1]
+		for i := len(sigs) - 1; i >= 0; i-- {
+			if sigs[i] == last {
+				consec++
+			} else {
+				break
+			}
+		}
+	}
+
+	prefixCount := 2
+	if len(messages) < prefixCount {
+		prefixCount = len(messages)
+	}
+	prefixRaw, _ := json.Marshal(messages[:prefixCount])
+	prefixSum := sha256.Sum256(prefixRaw)
+	prefixKey := hex.EncodeToString(prefixSum[:])[:16]
+
+	if len(sigs) > 0 {
+		lastSig := sigs[len(sigs)-1]
+		g.loopMu.Lock()
+		hist := append(g.loopHistory[prefixKey], lastSig)
+		if len(hist) > 12 {
+			hist = hist[len(hist)-12:]
+		}
+		g.loopHistory[prefixKey] = hist
+		if consec < 3 {
+			hConsec := 0
+			for i := len(hist) - 1; i >= 0; i-- {
+				if hist[i] == lastSig {
+					hConsec++
+				} else {
+					break
+				}
+			}
+			if hConsec > consec {
+				consec = hConsec
+			}
+		}
+		g.loopMu.Unlock()
+	}
+
+	if consec >= 3 {
+		already := false
+		if len(messages) > 0 {
+			if last, ok := messages[len(messages)-1].(map[string]any); ok && last["role"] == "system" {
+				if s, ok := last["content"].(string); ok && strings.Contains(s, LoopReminder) {
+					already = true
+				}
+			}
+		}
+		if !already {
+			messages = append(messages, map[string]any{
+				"role":    "system",
+				"content": LoopReminder,
+			})
+		}
+	}
+	return messages
+}
+
+func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, error) {
+	blobBytes, err := json.Marshal(middle)
+	if err != nil {
+		return "", err
+	}
+	blob := string(blobBytes)
+	if len(blob) > 48000 {
+		blob = blob[:24000] + "\n[...]\n" + blob[len(blob)-24000:]
+	}
+	reqPayload := map[string]any{
+		"model": "Qwen 4 - 35B",
+		"messages": []map[string]any{
+			{
+				"role":    "system",
+				"content": "Summarize the earlier coding conversation concisely. Preserve file paths, symbols, decisions, errors, and test results. Do not invent facts.",
+			},
+			{"role": "user", "content": blob},
+		},
+		"chat_template_kwargs": map[string]any{"enable_thinking": false},
+		"temperature":          0.2,
+		"max_tokens":           1200,
+		"stream":               false,
+	}
+	rawReq, _ := json.Marshal(reqPayload)
+	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawReq))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := g.Client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if len(out.Choices) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+}
+
+// ApplyRules mutates the /v1/chat/completions payload in place according to all Qwen4 Guard rules.
+func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
+	model, _ := body["model"].(string)
+	if !IsQwen4Model(model) {
+		return
+	}
+
+	tools := body["tools"]
+	var messages []any
+	var est int
+
+	if rawMsgs, ok := body["messages"].([]any); ok {
+		messages = rawMsgs
+		TrimToolOutputs(messages)
+		messages = g.CheckAndBreakLoop(messages)
+		body["messages"] = messages
+		est = EstimateTokens(messages, tools)
+
+		var sysPrefix []any
+		idx := 0
+		if len(messages) > 0 {
+			if m0, ok := messages[0].(map[string]any); ok && m0["role"] == "system" {
+				sysPrefix = []any{m0}
+				idx = 1
+			}
+		}
+		nonSysCount := len(messages) - idx
+		if est > g.CompactAt && nonSysCount >= 6 {
+			middle := messages[idx : len(messages)-4]
+			tail := messages[len(messages)-4:]
+			summary, err := g.summarizeMiddle(ctx, middle)
+			if err != nil {
+				log.Printf("[guard] compaction upstream error: %v", err)
+			} else if summary != "" {
+				compacted := make([]any, 0, len(sysPrefix)+2+len(tail))
+				compacted = append(compacted, sysPrefix...)
+				compacted = append(compacted,
+					map[string]any{"role": "user", "content": "[Context Compacted Summary]\n" + summary},
+					map[string]any{"role": "assistant", "content": "Understood. I have the compacted context summary and will continue from the latest messages."},
+				)
+				compacted = append(compacted, tail...)
+				newEst := EstimateTokens(compacted, tools)
+				log.Printf("[guard] compacted ~%d -> ~%d tokens", est, newEst)
+				messages = compacted
+				body["messages"] = messages
+				est = newEst
+			}
+		}
+	} else {
+		est = EstimateTokens(nil, tools)
+	}
+
+	if re, ok := body["reasoning_effort"].(string); ok && re == "max" {
+		body["reasoning_effort"] = "xhigh"
+	}
+
+	avail := g.CtxLimit - est - 512
+	if avail < 512 {
+		avail = 512
+	}
+	for _, k := range []string{"max_tokens", "max_completion_tokens"} {
+		if v, exists := body[k]; exists {
+			if n, ok := asInt(v); ok {
+				if n > avail {
+					n = avail
+				}
+				if n < 512 {
+					n = 512
+				}
+				body[k] = n
+			}
+		}
+	}
+
+	ctk, _ := body["chat_template_kwargs"].(map[string]any)
+	thinkingOff := false
+	if ctk != nil {
+		if et, ok := ctk["enable_thinking"].(bool); ok && !et {
+			thinkingOff = true
+		}
+	}
+	if re, ok := body["reasoning_effort"].(string); ok && re == "none" {
+		thinkingOff = true
+	}
+	if !thinkingOff {
+		var budget int
+		switch {
+		case est < 25000:
+			budget = 8196
+		case est <= 45000:
+			budget = 4096
+		default:
+			budget = 2048
+		}
+		if ctk == nil {
+			ctk = make(map[string]any)
+			body["chat_template_kwargs"] = ctk
+		}
+		ctk["thinking_budget_tokens"] = budget
+	}
+
+	if len(messages) > 0 {
+		if last, ok := messages[len(messages)-1].(map[string]any); ok && last["role"] == "tool" {
+			if tempVal, exists := body["temperature"]; !exists || tempVal == nil {
+				body["temperature"] = 0.2
+			} else if tf, ok := tempVal.(float64); ok && tf >= 0.5 {
+				body["temperature"] = 0.2
+			}
+			if _, exists := body["min_p"]; !exists {
+				body["min_p"] = 0.05
+			}
+		}
+	}
+}
+
+func asInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	default:
+		return 0, false
+	}
+}
