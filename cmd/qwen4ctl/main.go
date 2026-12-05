@@ -18,7 +18,9 @@ import (
 	"github.com/qwen4-local/qwen4ctl/internal/config"
 	"github.com/qwen4-local/qwen4ctl/internal/guard"
 	"github.com/qwen4-local/qwen4ctl/internal/hardware"
+	"github.com/qwen4-local/qwen4ctl/internal/memory"
 	"github.com/qwen4-local/qwen4ctl/internal/preset"
+	"github.com/qwen4-local/qwen4ctl/internal/service"
 )
 
 func main() {
@@ -57,6 +59,10 @@ func main() {
 		err = bench.APIBench(cfg, *pt, *mt, *reps)
 	case "quality-bench":
 		err = bench.QualityBench(cfg)
+	case "memory":
+		err = cmdMemory(args)
+	case "service":
+		err = cmdService(args)
 	case "health":
 		err = bench.Health(cfg)
 	case "metrics":
@@ -90,6 +96,8 @@ Commands:
   watch                Live 2s terminal + CSV monitor (tok/s, RAM, swap, VRAM, SM clock, temp)
   api-bench            Run 1 warm-up + 5 measured 4K streaming runs (logs CSV)
   quality-bench        Run qwen4_quality.py coding benchmark against live server
+  memory list|clear    Manage persisted per-project compacted summaries
+  service <action>     Manage systemd user service (install|start|stop|status|logs)
   health | metrics | telemetry | syscheck
   install | download | download-vision`)
 }
@@ -268,4 +276,57 @@ func cmdRun(cfg config.Config) error {
 		return err
 	}
 	return nil
+}
+
+func cmdMemory(args []string) error {
+	st := memory.NewStore("")
+	if len(args) == 0 || args[0] == "list" {
+		items, err := st.List()
+		if err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			fmt.Println("No saved project memories.")
+			return nil
+		}
+		fmt.Printf("%-16s  %-8s  %-14s  %s\n", "KEY", "SIZE", "AGE", "PROJECT")
+		for _, it := range items {
+			age := time.Since(it.UpdatedAt).Round(time.Minute)
+			fmt.Printf("%-16s  %-8d  %-14s  %s\n", it.Key, it.SizeBytes, age, it.ProjectID)
+		}
+		return nil
+	}
+	if args[0] == "clear" {
+		target := "all"
+		if len(args) > 1 {
+			target = args[1]
+		}
+		n, err := st.Clear(target)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Cleared %d project memory file(s).\n", n)
+		return nil
+	}
+	return fmt.Errorf("usage: qwen4ctl memory [list | clear [key|all]]")
+}
+
+func cmdService(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: qwen4ctl service {install|start|stop|status|logs}")
+	}
+	switch args[0] {
+	case "install":
+		return service.Install()
+	case "start":
+		return service.Start()
+	case "stop":
+		return service.Stop()
+	case "status":
+		return service.Status()
+	case "logs":
+		return service.Logs()
+	default:
+		return fmt.Errorf("unknown service action %q (use: install|start|stop|status|logs)", args[0])
+	}
 }

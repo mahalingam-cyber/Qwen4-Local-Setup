@@ -85,6 +85,11 @@ type Config struct {
 	BuildJobs        int
 	ConfirmKill      bool
 	QualityPy        string
+
+	CloudAPIURL string
+	CloudAPIKey string
+	CloudModel  string
+	CloudOnLoop bool
 }
 
 // DefaultConfig loads configuration from environment variables with portable $HOME defaults.
@@ -189,6 +194,11 @@ func DefaultConfig() Config {
 		BuildJobs:       envInt("BUILD_JOBS", 16),
 		ConfirmKill:     envBool("CONFIRM_KILL", false),
 		QualityPy:       envStr("QUALITY_PY", filepath.Join(scriptDir, "qwen4_quality.py")),
+
+		CloudAPIURL: os.Getenv("CLOUD_API_URL"),
+		CloudAPIKey: os.Getenv("CLOUD_API_KEY"),
+		CloudModel:  os.Getenv("CLOUD_MODEL"),
+		CloudOnLoop: envBool("CLOUD_ON_LOOP", os.Getenv("CLOUD_API_URL") != "" && os.Getenv("CLOUD_API_KEY") != ""),
 	}
 }
 

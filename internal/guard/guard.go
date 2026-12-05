@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/qwen4-local/qwen4ctl/internal/memory"
 )
 
 const (
@@ -25,13 +27,16 @@ const (
 	LoopReminder      = "Stop repeating the same failing tool call; inspect the error and try a different approach."
 )
 
-// Guard tracks loop history and proxies requests to llama-server.
+// Guard tracks loop history, runtime stats, and proxies requests to llama-server.
 type Guard struct {
 	UpstreamURL *url.URL
 	CtxLimit    int
 	CompactAt   int
 	Client      *http.Client
 	Proxy       *httputil.ReverseProxy
+	Stats       *Stats
+	Memory      *memory.Store
+	Cloud       CloudConfig
 
 	loopMu      sync.Mutex
 	loopHistory map[string][]string
@@ -63,6 +68,9 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		CtxLimit:    ctxLimit,
 		CompactAt:   compactAt,
 		Client:      client,
+		Stats:       NewStats("Qwen 4 - 35B", compactAt),
+		Memory:      memory.NewStore(""),
+		Cloud:       CloudConfigFromEnv(),
 		loopHistory: make(map[string][]string),
 	}
 
@@ -91,18 +99,55 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 	return g, nil
 }
 
-// ServeHTTP handles incoming HTTP requests, applying guard rules only on POST /v1/chat/completions.
+// ServeHTTP handles incoming HTTP requests, serving /api/guard/* locally and applying guard rules on POST /v1/chat/completions.
 func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/dashboard", "/dashboard/":
+		g.handleDashboard(w, r)
+		return
+	case "/api/guard/status":
+		g.handleStatus(w, r)
+		return
+	case "/api/guard/config":
+		g.handleConfig(w, r)
+		return
+	case "/mcp":
+		g.handleMCP(w, r)
+		return
+	}
+
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && r.Body != nil {
 		raw, err := io.ReadAll(r.Body)
 		_ = r.Body.Close()
+		var body map[string]any
+		isStream := false
+		guardActive := g.Stats == nil || g.Stats.IsGuardEnabled()
 		if err == nil && len(raw) > 0 {
-			var body map[string]any
 			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
-				g.ApplyRules(r.Context(), body)
-				if updated, err := json.Marshal(body); err == nil {
-					raw = updated
+				if reqModel, _ := body["model"].(string); strings.EqualFold(strings.TrimSpace(reqModel), "cloud-escalate") {
+					g.handleCloudEscalate(w, r, body)
+					return
 				}
+				if s, ok := body["stream"].(bool); ok && s {
+					isStream = true
+				}
+				if guardActive {
+					loopBroken := g.applyRulesWithHeaders(r.Context(), r.Header, body)
+					if loopBroken && g.Cloud.Enabled() && g.Cloud.OnLoop {
+						g.handleCloudEscalate(w, r, body)
+						return
+					}
+					if updated, err := json.Marshal(body); err == nil {
+						raw = updated
+					}
+				} else if g.Stats != nil {
+					model, _ := body["model"].(string)
+					g.Stats.RecordRequest(model, 0)
+				}
+			}
+			if !isStream && guardActive && SelfHealEnabled() && body != nil {
+				g.handleNonStreamingWithSelfHeal(w, r, body, raw)
+				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			r.ContentLength = int64(len(raw))
@@ -141,7 +186,8 @@ func EstimateTokens(messages []any, tools any) int {
 }
 
 // TrimToolOutputs middle-truncates historical role=="tool" messages (excluding last 2 messages) > 12000 chars.
-func TrimToolOutputs(messages []any) {
+func TrimToolOutputs(messages []any) int {
+	trimmed := 0
 	cutoff := len(messages) - 2
 	if cutoff < 0 {
 		cutoff = 0
@@ -155,6 +201,7 @@ func TrimToolOutputs(messages []any) {
 		case string:
 			if len(content) > ToolTrimThreshold {
 				m["content"] = content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:]
+				trimmed++
 			}
 		case []any:
 			for _, p := range content {
@@ -164,10 +211,12 @@ func TrimToolOutputs(messages []any) {
 				}
 				if txt, ok := part["text"].(string); ok && len(txt) > ToolTrimThreshold {
 					part["text"] = txt[:ToolTrimEdge] + ToolTrimMarker + txt[len(txt)-ToolTrimEdge:]
+					trimmed++
 				}
 			}
 		}
 	}
+	return trimmed
 }
 
 func toolCallSig(m map[string]any) string {
@@ -195,6 +244,11 @@ func toolCallSig(m map[string]any) string {
 
 // CheckAndBreakLoop detects >=3 consecutive identical tool calls and injects a system reminder.
 func (g *Guard) CheckAndBreakLoop(messages []any) []any {
+	msgs, _ := g.checkAndBreakLoop(messages)
+	return msgs
+}
+
+func (g *Guard) checkAndBreakLoop(messages []any) ([]any, bool) {
 	var sigs []string
 	for _, item := range messages {
 		m, ok := item.(map[string]any)
@@ -249,6 +303,7 @@ func (g *Guard) CheckAndBreakLoop(messages []any) []any {
 		g.loopMu.Unlock()
 	}
 
+	broken := false
 	if consec >= 3 {
 		already := false
 		if len(messages) > 0 {
@@ -263,9 +318,13 @@ func (g *Guard) CheckAndBreakLoop(messages []any) []any {
 				"role":    "system",
 				"content": LoopReminder,
 			})
+			broken = true
+			if g.Stats != nil {
+				g.Stats.IncLoopBreaks("3+ consecutive identical tool calls")
+			}
 		}
 	}
-	return messages
+	return messages, broken
 }
 
 func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, error) {
@@ -324,19 +383,34 @@ func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, erro
 
 // ApplyRules mutates the /v1/chat/completions payload in place according to all Qwen4 Guard rules.
 func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
+	g.applyRulesWithHeaders(ctx, nil, body)
+}
+
+func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, body map[string]any) bool {
 	model, _ := body["model"].(string)
 	if !IsQwen4Model(model) {
-		return
+		if g.Stats != nil {
+			g.Stats.RecordRequest(model, 0)
+		}
+		return false
+	}
+
+	compactAt := g.CompactAt
+	if g.Stats != nil {
+		compactAt = g.Stats.GetCompactAt()
 	}
 
 	tools := body["tools"]
 	var messages []any
 	var est int
+	var loopBroken bool
 
 	if rawMsgs, ok := body["messages"].([]any); ok {
 		messages = rawMsgs
-		TrimToolOutputs(messages)
-		messages = g.CheckAndBreakLoop(messages)
+		if n := TrimToolOutputs(messages); n > 0 && g.Stats != nil {
+			g.Stats.IncToolTrims(n, fmt.Sprintf("trimmed %d oversized tool output(s)", n))
+		}
+		messages, loopBroken = g.checkAndBreakLoop(messages)
 		body["messages"] = messages
 		est = EstimateTokens(messages, tools)
 
@@ -349,13 +423,40 @@ func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
 			}
 		}
 		nonSysCount := len(messages) - idx
-		if est > g.CompactAt && nonSysCount >= 6 {
+
+		projectID := ""
+		if g.Memory != nil && memory.Enabled() {
+			projectID = memory.DetectProjectID(headers, messages)
+		}
+
+		// Restore persisted project memory on new sessions (<= 2 non-system messages)
+		if projectID != "" && nonSysCount <= 2 {
+			if rec, err := g.Memory.LoadFresh(projectID, memory.DefaultMaxAge); err == nil && rec != nil {
+				messages = injectRestoredMemory(messages, rec.Summary)
+				body["messages"] = messages
+				est = EstimateTokens(messages, tools)
+				if len(messages) > 0 {
+					if m0, ok := messages[0].(map[string]any); ok && m0["role"] == "system" {
+						sysPrefix = []any{m0}
+						idx = 1
+					}
+				}
+				nonSysCount = len(messages) - idx
+			}
+		}
+
+		if est > compactAt && nonSysCount >= 6 {
 			middle := messages[idx : len(messages)-4]
 			tail := messages[len(messages)-4:]
 			summary, err := g.summarizeMiddle(ctx, middle)
 			if err != nil {
 				log.Printf("[guard] compaction upstream error: %v", err)
 			} else if summary != "" {
+				if projectID != "" && g.Memory != nil && memory.Enabled() {
+					if err := g.Memory.Save(projectID, summary); err != nil {
+						log.Printf("[guard] project memory save error: %v", err)
+					}
+				}
 				compacted := make([]any, 0, len(sysPrefix)+2+len(tail))
 				compacted = append(compacted, sysPrefix...)
 				compacted = append(compacted,
@@ -365,6 +466,9 @@ func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
 				compacted = append(compacted, tail...)
 				newEst := EstimateTokens(compacted, tools)
 				log.Printf("[guard] compacted ~%d -> ~%d tokens", est, newEst)
+				if g.Stats != nil {
+					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens", est, newEst))
+				}
 				messages = compacted
 				body["messages"] = messages
 				est = newEst
@@ -372,6 +476,9 @@ func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
 		}
 	} else {
 		est = EstimateTokens(nil, tools)
+	}
+	if g.Stats != nil {
+		g.Stats.RecordRequest(model, est)
 	}
 
 	if re, ok := body["reasoning_effort"].(string); ok && re == "max" {
@@ -435,6 +542,38 @@ func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
 			}
 		}
 	}
+	return loopBroken
+}
+
+func injectRestoredMemory(messages []any, summary string) []any {
+	const header = "[Restored Project Memory]"
+	for _, item := range messages {
+		if m, ok := item.(map[string]any); ok {
+			if s, ok := m["content"].(string); ok && strings.Contains(s, header) {
+				return messages
+			}
+		}
+	}
+	note := header + "\n" + summary
+	if len(messages) > 0 {
+		if m0, ok := messages[0].(map[string]any); ok && m0["role"] == "system" {
+			if s, ok := m0["content"].(string); ok {
+				cp := make(map[string]any, len(m0))
+				for k, v := range m0 {
+					cp[k] = v
+				}
+				cp["content"] = s + "\n\n" + note
+				out := make([]any, len(messages))
+				copy(out, messages)
+				out[0] = cp
+				return out
+			}
+		}
+	}
+	out := make([]any, 0, len(messages)+1)
+	out = append(out, map[string]any{"role": "system", "content": note})
+	out = append(out, messages...)
+	return out
 }
 
 func asInt(v any) (int, bool) {
