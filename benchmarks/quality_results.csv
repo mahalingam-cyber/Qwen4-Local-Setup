@@ -1,3 +1,5 @@
 ts,label,think,temp,n,n_ctx,min_p,pass,total,pass_pct,canary_line_pct,corruption_hits,median_tg_tps,median_comp_tokens,truncated,errors,wall_min
 20261205_185352,baseline_min005_t02,off,0.2,2,0,,29,30,96.7,100,0,41.5,120,0,0,2.8
 20261205_192016,guard_verify,off,0.2,2,0,,12,12,100.0,100,0,36.5,120,0,0,1.7
+20261205_202847,v2_go_verify,off,0.2,2,0,,12,12,100.0,100,0,36.9,122,0,0,1.7
+20261205_203752,v2_go_ac,off,0.2,2,0,,12,12,100.0,100,0,42.5,120,0,0,1.4
