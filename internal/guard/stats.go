@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"github.com/qwen4-local/qwen4ctl/internal/hardware"
 	"github.com/qwen4-local/qwen4ctl/internal/telemetry"
 )
 
@@ -33,32 +34,42 @@ type Stats struct {
 	startedAt         time.Time
 	guardEnabled      bool
 	activeModel       string
-	compactAt         int
-	lastPromptTokens  int
-	totalRequests     uint64
-	compactions       uint64
-	toolTrims         uint64
-	loopBreaks        uint64
-	validationRetries uint64
-	cloudEscalations  uint64
-	lastDecodeTPS     float64
-	peakDecodeTPS     float64
-	lastPromptTPS     float64
-	lastTTFTMs        float64
-	events            []GuardEvent
+	compactAt          int
+	lastPromptTokens   int
+	activeRequests     int
+	activePhase        string
+	activePromptTokens int
+	liveDecodeTPS      float64
+	livePromptTPS      float64
+	totalRequests      uint64
+	compactions        uint64
+	toolTrims          uint64
+	loopBreaks         uint64
+	validationRetries  uint64
+	cloudEscalations   uint64
+	lastDecodeTPS      float64
+	peakDecodeTPS      float64
+	lastPromptTPS      float64
+	lastTTFTMs         float64
+	events             []GuardEvent
 
 	prevPredTotal         float64
 	prevPredSecTotal      float64
+	hasPredBaseline       bool
 	prevPromptTotal       float64
 	prevPromptSecTotal    float64
+	hasPromptBaseline     bool
 	lastIntervalPredTPS   float64
 	lastIntervalPromptTPS float64
+	lastPredAdvanceAt     time.Time
+	lastPromptAdvanceAt   time.Time
 	childPort             int
 
 	teleMu       sync.RWMutex
 	gpu          GPUStatus
 	memory       MemoryStatus
 	cpu          CPUStatus
+	power        hardware.PowerInfo
 	prevCPUTotal uint64
 	prevCPUIdle  uint64
 	prevPerCore  map[int]cpuSample
@@ -72,9 +83,15 @@ type StatsSnapshot struct {
 	UptimeSeconds     int64        `json:"uptime_seconds"`
 	GuardEnabled      bool         `json:"guard_enabled"`
 	ActiveModel       string       `json:"active_model"`
-	CompactAt         int          `json:"compact_at"`
-	Ctx               int          `json:"ctx"`
-	LastPromptTokens  int          `json:"last_prompt_tokens"`
+	CompactAt          int          `json:"compact_at"`
+	Ctx                int          `json:"ctx"`
+	RuntimeState       string       `json:"runtime_state"`
+	ActiveRequests     int          `json:"active_requests"`
+	ActivePhase        string       `json:"active_phase"`
+	ActivePromptTokens int          `json:"active_prompt_tokens"`
+	LiveDecodeTPS      float64      `json:"live_decode_tps"`
+	LivePromptTPS      float64      `json:"live_prompt_tps"`
+	LastPromptTokens   int          `json:"last_prompt_tokens"`
 	TotalRequests     uint64       `json:"total_requests"`
 	Compactions       uint64       `json:"compactions"`
 	ToolTrims         uint64       `json:"tool_trims"`
@@ -98,6 +115,7 @@ func NewStats(activeModel string, compactAt int) *Stats {
 		guardEnabled: true,
 		activeModel:  activeModel,
 		compactAt:    clampCompactAt(compactAt),
+		activePhase:  "idle",
 		events:       make([]GuardEvent, 0, maxGuardEvents),
 		prevPerCore:  make(map[int]cpuSample),
 		stopCh:       make(chan struct{}),
@@ -140,14 +158,112 @@ func (s *Stats) SetCompactAt(v int) int {
 	return res
 }
 
-// SetLastPromptTokens updates lastPromptTokens from upstream usage.prompt_tokens when available.
+// SetLastPromptTokens updates lastPromptTokens (and activePromptTokens if a request is running).
 func (s *Stats) SetLastPromptTokens(tokens int) {
-	if tokens <= 0 {
+	if s == nil || tokens <= 0 {
 		return
 	}
 	s.mu.Lock()
 	s.lastPromptTokens = tokens
+	if s.activeRequests > 0 {
+		s.activePromptTokens = tokens
+	}
 	s.mu.Unlock()
+}
+
+// BeginRequest marks a chat request as active in "prefilling" phase.
+func (s *Stats) BeginRequest(estTokens int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.activeRequests++
+	if s.activePhase != "generating" {
+		s.activePhase = "prefilling"
+	}
+	if estTokens > 0 {
+		s.activePromptTokens = estTokens
+	}
+	s.mu.Unlock()
+}
+
+// SetRequestPhase updates the active request phase ("prefilling" or "generating") and optional live prompt tokens.
+func (s *Stats) SetRequestPhase(phase string, activePromptTokens int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.activeRequests > 0 {
+		if phase != "" {
+			s.activePhase = phase
+		}
+		if activePromptTokens > 0 {
+			s.activePromptTokens = activePromptTokens
+		}
+	}
+	s.mu.Unlock()
+}
+
+// UpdateLiveTPS updates live decode/prompt tok/s while an active request is running.
+func (s *Stats) UpdateLiveTPS(decodeTPS, promptTPS float64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.activeRequests > 0 {
+		if decodeTPS >= 0 {
+			s.liveDecodeTPS = decodeTPS
+		}
+		if promptTPS >= 0 {
+			s.livePromptTPS = promptTPS
+		}
+	}
+	s.mu.Unlock()
+}
+
+// EndRequest decrements ActiveRequests and resets live state/TPS/tokens to zero when idle.
+func (s *Stats) EndRequest() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.activeRequests > 0 {
+		s.activeRequests--
+	}
+	if s.activeRequests == 0 {
+		s.activePhase = "idle"
+		s.activePromptTokens = 0
+		s.liveDecodeTPS = 0
+		s.livePromptTPS = 0
+	}
+	s.mu.Unlock()
+}
+
+// ResetStats clears historical counters, last/peak perf fields, and event logs while preserving live state.
+func (s *Stats) ResetStats() StatsSnapshot {
+	if s == nil {
+		return StatsSnapshot{}
+	}
+	s.mu.Lock()
+	s.totalRequests = 0
+	s.compactions = 0
+	s.toolTrims = 0
+	s.loopBreaks = 0
+	s.validationRetries = 0
+	s.cloudEscalations = 0
+	s.lastDecodeTPS = 0
+	s.peakDecodeTPS = 0
+	s.lastPromptTPS = 0
+	s.lastTTFTMs = 0
+	s.lastPromptTokens = 0
+	s.lastIntervalPredTPS = 0
+	s.lastIntervalPromptTPS = 0
+	s.lastPredAdvanceAt = time.Time{}
+	s.lastPromptAdvanceAt = time.Time{}
+	s.events = s.events[:0]
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	return snap
 }
 
 // GetActiveModel returns the current active model name.
@@ -218,7 +334,7 @@ func (s *Stats) appendEventLocked(typ, detail string) {
 	s.events = append(s.events, ev)
 }
 
-// RecordRequest updates total request count, active model, and last prompt token estimate.
+// RecordRequest updates total request count, active model, and prompt token estimates.
 func (s *Stats) RecordRequest(model string, estTokens int) {
 	s.mu.Lock()
 	s.totalRequests++
@@ -227,6 +343,9 @@ func (s *Stats) RecordRequest(model string, estTokens int) {
 	}
 	if estTokens > 0 {
 		s.lastPromptTokens = estTokens
+		if s.activeRequests > 0 {
+			s.activePromptTokens = estTokens
+		}
 	}
 	s.mu.Unlock()
 }
@@ -302,24 +421,46 @@ func (s *Stats) Snapshot() StatsSnapshot {
 func (s *Stats) snapshotLocked() StatsSnapshot {
 	evCopy := make([]GuardEvent, len(s.events))
 	copy(evCopy, s.events)
+	phase := s.activePhase
+	if phase == "" {
+		phase = "idle"
+	}
+	activeTokens := s.activePromptTokens
+	liveDecode := s.liveDecodeTPS
+	livePrompt := s.livePromptTPS
+	if s.activeRequests == 0 {
+		phase = "idle"
+		activeTokens = 0
+		if !s.lastPredAdvanceAt.IsZero() && time.Since(s.lastPredAdvanceAt) > 2*time.Second {
+			liveDecode = 0
+		}
+		if !s.lastPromptAdvanceAt.IsZero() && time.Since(s.lastPromptAdvanceAt) > 2*time.Second {
+			livePrompt = 0
+		}
+	}
 	return StatsSnapshot{
-		StartedAt:         s.startedAt,
-		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),
-		GuardEnabled:      s.guardEnabled,
-		ActiveModel:       s.activeModel,
-		CompactAt:         s.compactAt,
-		LastPromptTokens:  s.lastPromptTokens,
-		TotalRequests:     s.totalRequests,
-		Compactions:       s.compactions,
-		ToolTrims:         s.toolTrims,
-		LoopBreaks:        s.loopBreaks,
-		ValidationRetries: s.validationRetries,
-		CloudEscalations:  s.cloudEscalations,
-		LastDecodeTPS:     s.lastDecodeTPS,
-		PeakDecodeTPS:     s.peakDecodeTPS,
-		LastPromptTPS:     s.lastPromptTPS,
-		LastTTFTMs:        s.lastTTFTMs,
-		Events:            evCopy,
+		StartedAt:          s.startedAt,
+		UptimeSeconds:      int64(time.Since(s.startedAt).Seconds()),
+		GuardEnabled:       s.guardEnabled,
+		ActiveModel:        s.activeModel,
+		CompactAt:          s.compactAt,
+		ActiveRequests:     s.activeRequests,
+		ActivePhase:        phase,
+		ActivePromptTokens: activeTokens,
+		LiveDecodeTPS:      liveDecode,
+		LivePromptTPS:      livePrompt,
+		LastPromptTokens:   s.lastPromptTokens,
+		TotalRequests:      s.totalRequests,
+		Compactions:        s.compactions,
+		ToolTrims:          s.toolTrims,
+		LoopBreaks:         s.loopBreaks,
+		ValidationRetries:  s.validationRetries,
+		CloudEscalations:   s.cloudEscalations,
+		LastDecodeTPS:      s.lastDecodeTPS,
+		PeakDecodeTPS:      s.peakDecodeTPS,
+		LastPromptTPS:      s.lastPromptTPS,
+		LastTTFTMs:         s.lastTTFTMs,
+		Events:             evCopy,
 	}
 }
 
@@ -371,12 +512,13 @@ type LlamaMetrics struct {
 
 // StatusResponse is the JSON payload returned by GET /api/guard/status.
 type StatusResponse struct {
-	Guard   StatsSnapshot `json:"guard"`
-	GPU     GPUStatus     `json:"gpu"`
-	Memory  MemoryStatus  `json:"memory"`
-	CPU     CPUStatus     `json:"cpu"`
-	Metrics LlamaMetrics  `json:"metrics"`
-	Models  []ModelStatus `json:"models"`
+	Guard   StatsSnapshot      `json:"guard"`
+	GPU     GPUStatus          `json:"gpu"`
+	Memory  MemoryStatus       `json:"memory"`
+	CPU     CPUStatus          `json:"cpu"`
+	Power   hardware.PowerInfo `json:"power"`
+	Metrics LlamaMetrics       `json:"metrics"`
+	Models  []ModelStatus      `json:"models"`
 }
 
 func queryGPUStatus(ctx context.Context) GPUStatus {
@@ -508,10 +650,12 @@ func (s *Stats) sampleTelemetry(ctx context.Context) {
 	gpu := queryGPUStatus(ctx)
 	mem := readMemoryStatus()
 	cpu := s.readCPUStatus()
+	power := hardware.QueryPower()
 	s.teleMu.Lock()
 	s.gpu = gpu
 	s.memory = mem
 	s.cpu = cpu
+	s.power = power
 	s.teleMu.Unlock()
 }
 
@@ -538,15 +682,15 @@ func (s *Stats) Stop() {
 	})
 }
 
-// TelemetrySnapshot returns the latest cached GPU, memory, and CPU telemetry.
-func (s *Stats) TelemetrySnapshot() (GPUStatus, MemoryStatus, CPUStatus) {
+// TelemetrySnapshot returns the latest cached GPU, memory, CPU, and power telemetry.
+func (s *Stats) TelemetrySnapshot() (GPUStatus, MemoryStatus, CPUStatus, hardware.PowerInfo) {
 	s.teleMu.RLock()
 	defer s.teleMu.RUnlock()
 	perCore := make([]float64, len(s.cpu.PerCoreCPU))
 	copy(perCore, s.cpu.PerCoreCPU)
 	cpuCopy := s.cpu
 	cpuCopy.PerCoreCPU = perCore
-	return s.gpu, s.memory, cpuCopy
+	return s.gpu, s.memory, cpuCopy, s.power
 }
 
 func (s *Stats) readCPUStatus() CPUStatus {
@@ -660,18 +804,15 @@ func (g *Guard) fetchLlamaMetrics(ctx context.Context, target string) LlamaMetri
 	promptSecTotal := parsePromValue(text, "llamacpp:prompt_tokens_seconds_total")
 
 	predTPS, promptTPS := g.Stats.DeriveTPS(rawPredTPS, rawPromptTPS, predTotal, predSecTotal, promptTotal, promptSecTotal)
-	lm := LlamaMetrics{
+	return LlamaMetrics{
 		Available:    true,
 		PredictedTPS: predTPS,
 		PromptTPS:    promptTPS,
 	}
-	if g.Stats != nil && (lm.PredictedTPS > 0 || lm.PromptTPS > 0) {
-		g.Stats.RecordPerf(lm.PredictedTPS, lm.PromptTPS, 0)
-	}
-	return lm
 }
 
-// DeriveTPS falls back to cumulative and per-interval delta TPS when instant gauges are 0.
+// DeriveTPS returns live decode/prompt TPS only while active or counters are advancing in the 2s window;
+// when idle (ActiveRequests == 0) and counters are static, it returns 0.0 instead of freezing stale values.
 func (s *Stats) DeriveTPS(predTPS, promptTPS, predTotal, predSecTotal, promptTotal, promptSecTotal float64) (float64, float64) {
 	if s == nil {
 		if predTPS == 0 && predTotal > 0 && predSecTotal > 0 {
@@ -685,50 +826,108 @@ func (s *Stats) DeriveTPS(predTPS, promptTPS, predTotal, predSecTotal, promptTot
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
+	predAdvanced := false
 	if predTotal < s.prevPredTotal || predSecTotal < s.prevPredSecTotal {
 		s.prevPredTotal = 0
 		s.prevPredSecTotal = 0
 		s.lastIntervalPredTPS = 0
+		s.hasPredBaseline = false
 	}
-	if predTotal > s.prevPredTotal && predSecTotal > s.prevPredSecTotal {
+	if !s.hasPredBaseline {
+		s.hasPredBaseline = true
+		if predTotal > 0 || predSecTotal > 0 {
+			s.prevPredTotal = predTotal
+			s.prevPredSecTotal = predSecTotal
+			if s.activeRequests > 0 && predTotal > 0 && predSecTotal > 0 {
+				s.lastIntervalPredTPS = predTotal / predSecTotal
+				s.lastPredAdvanceAt = now
+				predAdvanced = true
+			}
+		}
+	} else if predTotal > s.prevPredTotal && predSecTotal > s.prevPredSecTotal {
 		dt := predTotal - s.prevPredTotal
 		ds := predSecTotal - s.prevPredSecTotal
 		if ds > 0 {
 			s.lastIntervalPredTPS = dt / ds
+			s.lastPredAdvanceAt = now
+			predAdvanced = true
 		}
 		s.prevPredTotal = predTotal
 		s.prevPredSecTotal = predSecTotal
 	}
 
+	promptAdvanced := false
 	if promptTotal < s.prevPromptTotal || promptSecTotal < s.prevPromptSecTotal {
 		s.prevPromptTotal = 0
 		s.prevPromptSecTotal = 0
 		s.lastIntervalPromptTPS = 0
+		s.hasPromptBaseline = false
 	}
-	if promptTotal > s.prevPromptTotal && promptSecTotal > s.prevPromptSecTotal {
+	if !s.hasPromptBaseline {
+		s.hasPromptBaseline = true
+		if promptTotal > 0 || promptSecTotal > 0 {
+			s.prevPromptTotal = promptTotal
+			s.prevPromptSecTotal = promptSecTotal
+			if s.activeRequests > 0 && promptTotal > 0 && promptSecTotal > 0 {
+				s.lastIntervalPromptTPS = promptTotal / promptSecTotal
+				s.lastPromptAdvanceAt = now
+				promptAdvanced = true
+			}
+		}
+	} else if promptTotal > s.prevPromptTotal && promptSecTotal > s.prevPromptSecTotal {
 		dt := promptTotal - s.prevPromptTotal
 		ds := promptSecTotal - s.prevPromptSecTotal
 		if ds > 0 {
 			s.lastIntervalPromptTPS = dt / ds
+			s.lastPromptAdvanceAt = now
+			promptAdvanced = true
 		}
 		s.prevPromptTotal = promptTotal
 		s.prevPromptSecTotal = promptSecTotal
 	}
 
-	if predTPS == 0 {
-		if s.lastIntervalPredTPS > 0 {
-			predTPS = s.lastIntervalPredTPS
-		} else if predTotal > 0 && predSecTotal > 0 {
-			predTPS = predTotal / predSecTotal
+	predActive := s.activeRequests > 0 || predAdvanced || (!s.lastPredAdvanceAt.IsZero() && now.Sub(s.lastPredAdvanceAt) <= 2*time.Second)
+	promptActive := s.activeRequests > 0 || promptAdvanced || (!s.lastPromptAdvanceAt.IsZero() && now.Sub(s.lastPromptAdvanceAt) <= 2*time.Second)
+
+	if !predActive {
+		predTPS = 0
+	} else {
+		if predTPS == 0 {
+			if s.lastIntervalPredTPS > 0 {
+				predTPS = s.lastIntervalPredTPS
+			} else if s.liveDecodeTPS > 0 {
+				predTPS = s.liveDecodeTPS
+			} else if predTotal > 0 && predSecTotal > 0 {
+				predTPS = predTotal / predSecTotal
+			}
+		}
+		if predTPS > 0 {
+			s.liveDecodeTPS = predTPS
 		}
 	}
-	if promptTPS == 0 {
-		if s.lastIntervalPromptTPS > 0 {
-			promptTPS = s.lastIntervalPromptTPS
-		} else if promptTotal > 0 && promptSecTotal > 0 {
-			promptTPS = promptTotal / promptSecTotal
+	if s.activeRequests == 0 && !predActive {
+		s.liveDecodeTPS = 0
+	}
+
+	if !promptActive {
+		promptTPS = 0
+	} else {
+		if promptTPS == 0 {
+			if s.lastIntervalPromptTPS > 0 {
+				promptTPS = s.lastIntervalPromptTPS
+			} else if promptTotal > 0 && promptSecTotal > 0 {
+				promptTPS = promptTotal / promptSecTotal
+			}
+		}
+		if promptTPS > 0 {
+			s.livePromptTPS = promptTPS
 		}
 	}
+	if s.activeRequests == 0 && !promptActive {
+		s.livePromptTPS = 0
+	}
+
 	return predTPS, promptTPS
 }
 
@@ -816,23 +1015,54 @@ func parsePromValue(text, metric string) float64 {
 	return 0
 }
 
+// ComputeRuntimeState derives the canonical runtime state from router models and live request phase.
+func ComputeRuntimeState(models []ModelStatus, snap StatsSnapshot) string {
+	if snap.ActiveRequests > 0 {
+		if snap.ActivePhase == "generating" {
+			return "generating"
+		}
+		return "prefilling"
+	}
+	hasLoading := false
+	hasLoaded := false
+	for _, m := range models {
+		switch strings.ToLower(strings.TrimSpace(m.Status)) {
+		case "loading":
+			hasLoading = true
+		case "loaded":
+			hasLoaded = true
+		}
+	}
+	if hasLoading {
+		return "loading"
+	}
+	if hasLoaded {
+		return "loaded_idle"
+	}
+	return "unloaded"
+}
+
 func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
+	models, childPort := g.queryRouterModels(ctx)
+	lm := g.queryLlamaMetrics(ctx, childPort)
+
 	var snap StatsSnapshot
 	var gpu GPUStatus
 	var mem MemoryStatus
 	var cpu CPUStatus
+	var power hardware.PowerInfo
 	if g.Stats != nil {
 		snap = g.Stats.Snapshot()
-		gpu, mem, cpu = g.Stats.TelemetrySnapshot()
+		gpu, mem, cpu, power = g.Stats.TelemetrySnapshot()
 	}
 	snap.Ctx = g.CtxLimit
-	models, childPort := g.queryRouterModels(ctx)
-	lm := g.queryLlamaMetrics(ctx, childPort)
+	snap.RuntimeState = ComputeRuntimeState(models, snap)
 	return StatusResponse{
 		Guard:   snap,
 		GPU:     gpu,
 		Memory:  mem,
 		CPU:     cpu,
+		Power:   power,
 		Metrics: lm,
 		Models:  models,
 	}
@@ -992,6 +1222,21 @@ func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(snap)
 }
 
+func (g *Guard) handleResetStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if g.Stats == nil {
+		_ = json.NewEncoder(w).Encode(StatsSnapshot{})
+		return
+	}
+	snap := g.Stats.ResetStats()
+	snap.Ctx = g.CtxLimit
+	_ = json.NewEncoder(w).Encode(snap)
+}
+
 func (g *Guard) handleMemories(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
@@ -1033,6 +1278,10 @@ func (g *Guard) handleTestPing(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+	if g.Stats != nil {
+		g.Stats.BeginRequest(0)
+		defer g.Stats.EndRequest()
 	}
 	model := g.Stats.GetActiveModel()
 	payload := map[string]any{
@@ -1084,6 +1333,9 @@ func (g *Guard) handleTestPing(w http.ResponseWriter, r *http.Request) {
 		}
 		if firstTok.IsZero() {
 			firstTok = time.Now()
+			if g.Stats != nil {
+				g.Stats.SetRequestPhase("generating", 0)
+			}
 		}
 		chunks++
 	}

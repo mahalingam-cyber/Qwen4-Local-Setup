@@ -270,7 +270,7 @@ func isAllowedLocalOrigin(origin, reqHost string) bool {
 
 func requiresJSONContentType(path string) bool {
 	switch path {
-	case "/api/guard/config", "/api/guard/test-ping", "/mcp", "/v1/chat/completions":
+	case "/api/guard/config", "/api/guard/reset-stats", "/api/guard/test-ping", "/mcp", "/v1/chat/completions":
 		return true
 	default:
 		return false
@@ -314,6 +314,9 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/guard/config":
 		g.handleConfig(w, r)
 		return
+	case r.URL.Path == "/api/guard/reset-stats":
+		g.handleResetStats(w, r)
+		return
 	case r.URL.Path == "/api/guard/memories":
 		g.handleMemories(w, r)
 		return
@@ -348,6 +351,10 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			StatusCode: http.StatusOK,
 		}
 		if len(raw) > 0 {
+			if g.Stats != nil {
+				g.Stats.BeginRequest(0)
+				defer g.Stats.EndRequest()
+			}
 			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
 				if reqModel, _ := body["model"].(string); strings.EqualFold(strings.TrimSpace(reqModel), "cloud-escalate") {
 					g.handleCloudEscalate(w, r, body)
@@ -1348,6 +1355,9 @@ func (g *Guard) recordTurnTelemetry(meta *turnTelemetry) {
 			kvRatio = 1
 		}
 	}
+	if g.Stats != nil && (meta.DecodeTPS > 0 || meta.TTFTMs > 0) {
+		g.Stats.RecordPerf(meta.DecodeTPS, 0, meta.TTFTMs)
+	}
 	if g.Traces != nil {
 		g.Traces.Record(telemetry.TraceRecord{
 			Timestamp:           time.Now().UTC().Format(time.RFC3339Nano),
@@ -1541,8 +1551,22 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 						if hasContent {
 							if firstContentTime.IsZero() {
 								firstContentTime = time.Now()
+								if g.Stats != nil {
+									g.Stats.SetRequestPhase("generating", 0)
+								}
 							}
 							contentChunks++
+							if g.Stats != nil {
+								liveTPS := meta.DecodeTPS
+								if liveTPS == 0 {
+									if genS := time.Since(firstContentTime).Seconds(); genS > 0.05 && contentChunks > 1 {
+										liveTPS = float64(contentChunks-1) / genS
+									}
+								}
+								if liveTPS > 0 {
+									g.Stats.UpdateLiveTPS(liveTPS, 0)
+								}
+							}
 						}
 						if g.Stats != nil && pt > 0 {
 							g.Stats.SetLastPromptTokens(pt)

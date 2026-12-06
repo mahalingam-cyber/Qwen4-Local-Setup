@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  BatteryCharging,
   Cpu,
   Database,
   Flame,
   HardDrive,
   Palette,
   Play,
+  Plug,
   RefreshCw,
+  RotateCcw,
   Server,
   Shield,
   ShieldOff,
@@ -175,6 +178,29 @@ const THEMES: ThemePreset[] = [
 
 const MAX_PTS = 90;
 const ROUTER_MODELS = ["Qwen 4 - 35B", "Spark X - 4B", "MiniCPM - 2B", "LFM 2.5 - 1.7B"];
+const POWER_MODES = [
+  { key: "ac_performance", source: "AC", label: "Performance" },
+  { key: "ac_balanced", source: "AC", label: "Balanced" },
+  { key: "ac_power_saver", source: "AC", label: "Power Saver" },
+  { key: "battery_performance", source: "Battery", label: "Performance" },
+  { key: "battery_balanced", source: "Battery", label: "Balanced" },
+  { key: "battery_power_saver", source: "Battery", label: "Power Saver" },
+] as const;
+
+function runtimeBadgeMeta(state: string | undefined) {
+  switch (state) {
+    case "generating":
+      return { label: "GENERATING", bg: "#10b981", fg: "#ffffff", pulse: true };
+    case "prefilling":
+      return { label: "PREFILLING", bg: "#06b6d4", fg: "#0f172a", pulse: true };
+    case "loading":
+      return { label: "LOADING", bg: "#f59e0b", fg: "#111111", pulse: true };
+    case "loaded_idle":
+      return { label: "LOADED · IDLE", bg: "#475569", fg: "#ffffff", pulse: false };
+    default:
+      return { label: "UNLOADED", bg: "#e11d48", fg: "#ffffff", pulse: false };
+  }
+}
 
 function RadialGauge({
   label,
@@ -307,7 +333,11 @@ export default function App() {
           : d.guard.compact_at
       );
       const liveTPS =
-        d.metrics.available && d.metrics.predicted_tps > 0 ? d.metrics.predicted_tps : d.guard.last_decode_tps;
+        (d.guard.live_decode_tps || 0) > 0
+          ? d.guard.live_decode_tps
+          : d.metrics.available && d.metrics.predicted_tps > 0
+            ? d.metrics.predicted_tps
+            : 0;
       const vTotal = d.gpu.vram_total_mib || 8151;
       const vPct = (d.gpu.vram_used_mib / vTotal) * 100;
       setHist((prev) => {
@@ -527,6 +557,22 @@ export default function App() {
     });
   };
 
+  const resetStats = async () => {
+    try {
+      const r = await fetch("/api/guard/reset-stats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (r.ok) {
+        setHist([]);
+        setPingText("");
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const switchModel = async (name: string) => {
     setSwitchStatus(`Switching to ${name}...`);
     try {
@@ -612,9 +658,19 @@ export default function App() {
   const gpu = status?.gpu;
   const mem = status?.memory;
   const cpu = status?.cpu;
+  const pwr = status?.power;
   const met = status?.metrics;
 
-  const liveTPS = met?.available && (met.predicted_tps || 0) > 0 ? met.predicted_tps : g?.last_decode_tps || 0;
+  const runtimeState = g?.runtime_state || (g?.active_requests ? "prefilling" : "unloaded");
+  const badge = runtimeBadgeMeta(runtimeState);
+  const isActivelyRunning = runtimeState === "generating" || runtimeState === "prefilling";
+  const liveTPS =
+    (g?.live_decode_tps || 0) > 0
+      ? g!.live_decode_tps
+      : met?.available && (met.predicted_tps || 0) > 0
+        ? met.predicted_tps
+        : 0;
+  const activeTokens = g?.active_prompt_tokens || 0;
   const vTotal = gpu?.vram_total_mib || 8151;
   const vUsed = gpu?.vram_used_mib || 0;
   const vPct = (vUsed / vTotal) * 100;
@@ -642,7 +698,14 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v5.0.0
+                v5.1.0
+              </span>
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide"
+                style={{ backgroundColor: badge.bg, color: badge.fg }}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full bg-current ${badge.pulse ? "animate-pulse" : ""}`} />
+                {badge.label}
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
@@ -720,11 +783,16 @@ export default function App() {
             <div className="theme-card p-4">
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
                 <span>Active Model</span>
-                <Server className="h-3.5 w-3.5" />
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold"
+                  style={{ backgroundColor: badge.bg, color: badge.fg }}
+                >
+                  {badge.label}
+                </span>
               </div>
               <div className="mt-1.5 truncate text-base font-bold">{g?.active_model || "Qwen 4 - 35B"}</div>
               <div className="mono-num mt-1 text-xs" style={{ color: "var(--muted)" }}>
-                reqs {g?.total_requests || 0} · p-state {gpu?.pstate || "--"}
+                active {g?.active_requests || 0} · total {g?.total_requests || 0} · p-state {gpu?.pstate || "--"}
               </div>
             </div>
 
@@ -733,9 +801,11 @@ export default function App() {
                 <span>Decode Throughput</span>
                 <Zap className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
               </div>
-              <div className="mono-num mt-1.5 text-2xl font-bold" style={{ color: "var(--accent)" }}>{liveTPS.toFixed(1)} tok/s</div>
+              <div className="mono-num mt-1.5 text-2xl font-bold" style={{ color: isActivelyRunning || liveTPS > 0 ? "var(--accent)" : "var(--muted)" }}>
+                {isActivelyRunning || liveTPS > 0 ? `${liveTPS.toFixed(1)} tok/s` : "0.0 tok/s · IDLE"}
+              </div>
               <div className="mono-num mt-1 text-xs" style={{ color: "var(--muted)" }}>
-                last {(g?.last_decode_tps || 0).toFixed(1)} · peak {(g?.peak_decode_tps || 0).toFixed(1)} · ttft{" "}
+                Last: {(g?.last_decode_tps || 0).toFixed(1)} · Peak: {(g?.peak_decode_tps || 0).toFixed(1)} · ttft{" "}
                 {(g?.last_ttft_ms || 0).toFixed(0)}ms
               </div>
               {traceSummary && (
@@ -797,11 +867,11 @@ export default function App() {
               icon={<HardDrive className="h-3.5 w-3.5" />}
             />
             <RadialGauge
-              label="Context Depth"
-              valueText={`${(g?.last_prompt_tokens || 0).toLocaleString()} / ${ctxLimit.toLocaleString()}`}
-              subText={`compact @ ${(g?.compact_at || 30000).toLocaleString()}`}
-              centerText={`${Math.min(100, ((g?.last_prompt_tokens || 0) / ctxLimit) * 100).toFixed(0)}%`}
-              pct={((g?.last_prompt_tokens || 0) / ctxLimit) * 100}
+              label="Context Depth (Live)"
+              valueText={`${activeTokens.toLocaleString()} / ${ctxLimit.toLocaleString()}`}
+              subText={`Last turn: ${(g?.last_prompt_tokens || 0).toLocaleString()} · compact @ ${(g?.compact_at || 30000).toLocaleString()}`}
+              centerText={`${Math.min(100, (activeTokens / ctxLimit) * 100).toFixed(0)}%`}
+              pct={(activeTokens / ctxLimit) * 100}
               strokeColor={theme.accent}
               trackColor={trackColor}
               icon={<Database className="h-3.5 w-3.5" />}
@@ -818,11 +888,63 @@ export default function App() {
             />
           </div>
 
+          <div className="theme-card p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+                {pwr?.ac_online ? <Plug className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} /> : <BatteryCharging className="h-3.5 w-3.5 text-amber-500" />}
+                <span>6-Mode Power Matrix</span>
+                <span className="theme-surface mono-num px-2 py-0.5 text-[10px] font-bold" style={{ color: "var(--text)" }}>
+                  {pwr ? (pwr.ac_online ? "AC Plugged" : "On Battery") : "Detecting..."}
+                  {pwr && pwr.battery_pct >= 0 ? ` · ${pwr.battery_pct}%${pwr.battery_status ? ` (${pwr.battery_status})` : ""}` : ""}
+                </span>
+              </div>
+              {pwr && !pwr.optimal_for_llm && (
+                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-500">
+                  Not AC · Performance — throughput throttled
+                </span>
+              )}
+              {pwr && pwr.optimal_for_llm && (
+                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-500">
+                  Optimal for LLM ({pwr.mode_label})
+                </span>
+              )}
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              {POWER_MODES.map((m) => {
+                const active = pwr?.mode_key === m.key;
+                return (
+                  <div
+                    key={m.key}
+                    className="rounded-lg px-3 py-2 text-xs transition"
+                    style={
+                      active
+                        ? { backgroundColor: "var(--accent)", color: "var(--accent-fg)", fontWeight: 700 }
+                        : { backgroundColor: "var(--surface-alt)", color: "var(--muted)", border: "1px solid var(--border)" }
+                    }
+                  >
+                    <div className="text-[10px] uppercase tracking-wider opacity-80">{m.source}</div>
+                    <div className="truncate font-semibold">{m.label}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div className="theme-card p-4 lg:col-span-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-                  90-Sample Rolling Telemetry
+                <div className="flex items-center gap-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+                    90-Sample Rolling Telemetry
+                  </div>
+                  <button
+                    onClick={() => void resetStats()}
+                    title="Reset historical counters and rolling chart"
+                    className="theme-surface inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold hover:opacity-80"
+                    style={{ color: "var(--text)" }}
+                  >
+                    <RotateCcw className="h-3 w-3" /> Reset
+                  </button>
                 </div>
                 <div className="flex gap-4 text-xs font-semibold">
                   <span className="inline-flex items-center gap-1.5" style={{ color: "var(--accent)" }}>

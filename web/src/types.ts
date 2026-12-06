@@ -11,6 +11,12 @@ export interface StatsSnapshot {
   active_model: string;
   compact_at: number;
   ctx: number;
+  runtime_state: string;
+  active_requests: number;
+  active_phase: string;
+  active_prompt_tokens: number;
+  live_decode_tps: number;
+  live_prompt_tps: number;
   last_prompt_tokens: number;
   total_requests: number;
   compactions: number;
@@ -23,6 +29,18 @@ export interface StatsSnapshot {
   last_prompt_tps: number;
   last_ttft_ms: number;
   events: GuardEvent[];
+}
+
+export interface PowerInfo {
+  source: string;
+  ac_online: boolean;
+  battery_pct: number;
+  battery_status?: string;
+  profile: string;
+  mode_key: string;
+  mode_label: string;
+  governor?: string;
+  optimal_for_llm: boolean;
 }
 
 export interface GPUStatus {
@@ -71,6 +89,7 @@ export interface StatusResponse {
   gpu: GPUStatus;
   memory: MemoryStatus;
   cpu: CPUStatus;
+  power?: PowerInfo;
   metrics: LlamaMetrics;
   models: ModelStatus[];
 }

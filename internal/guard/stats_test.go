@@ -389,6 +389,8 @@ func TestGuard_ChildPortMetricsScraping(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
+	g.Stats.BeginRequest(100)
+	defer g.Stats.EndRequest()
 	gs := httptest.NewServer(g)
 	defer gs.Close()
 
@@ -442,6 +444,8 @@ func TestGuard_CumulativeAndDeltaTPSTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
+	g.Stats.BeginRequest(100)
+	defer g.Stats.EndRequest()
 
 	lm1 := g.queryLlamaMetrics(context.Background(), 0)
 	if !lm1.Available || lm1.PredictedTPS != 40 || lm1.PromptTPS != 1000 {
@@ -507,5 +511,161 @@ func TestGuard_TracesEndpointAndUsageCapture(t *testing.T) {
 	tr := out.Traces[0]
 	if tr.PromptTokensActual != 1000 || tr.TokensCached != 950 || tr.CompletionTokens != 42 || tr.KVHitRatio < 0.94 || tr.DecodeTPS != 39.5 {
 		t.Fatalf("unexpected trace fields: %+v", tr)
+	}
+}
+
+func TestStats_IdleZeroLiveTPSAndPromptTokens(t *testing.T) {
+	childSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte(
+				"llamacpp:predicted_tokens_seconds 31.1\n" +
+					"llamacpp:prompt_tokens_seconds 640.0\n" +
+					"llamacpp:tokens_predicted_total 500\n" +
+					"llamacpp:tokens_predicted_seconds_total 16.0\n",
+			))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer childSrv.Close()
+
+	childPort := childSrv.URL[strings.LastIndex(childSrv.URL, ":")+1:]
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":"Qwen 4 - 35B","status":{"value":"loaded","args":["llama-server","--port",%q]}}]}`, childPort)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer routerSrv.Close()
+
+	g, err := New(routerSrv.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	g.Stats.RecordRequest("Qwen 4 - 35B", 12345)
+	g.Stats.RecordPerf(31.1, 640.0, 210.0)
+
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	resp, err := http.Get(gs.URL + "/api/guard/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var sr StatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
+		t.Fatal(err)
+	}
+	if sr.Guard.RuntimeState != "loaded_idle" {
+		t.Fatalf("expected runtime_state=loaded_idle, got %q", sr.Guard.RuntimeState)
+	}
+	if sr.Guard.LiveDecodeTPS != 0 || sr.Metrics.PredictedTPS != 0 {
+		t.Fatalf("expected idle live/metrics TPS to be 0, got live=%v metrics=%v", sr.Guard.LiveDecodeTPS, sr.Metrics.PredictedTPS)
+	}
+	if sr.Guard.ActivePromptTokens != 0 {
+		t.Fatalf("expected active_prompt_tokens=0 when idle, got %d", sr.Guard.ActivePromptTokens)
+	}
+	if sr.Guard.LastPromptTokens != 12345 || sr.Guard.LastDecodeTPS != 31.1 {
+		t.Fatalf("expected historical Last* preserved, got prompt=%d tps=%v", sr.Guard.LastPromptTokens, sr.Guard.LastDecodeTPS)
+	}
+	if sr.Power.ModeKey == "" || sr.Power.ModeLabel == "" {
+		t.Fatalf("expected non-empty power info, got %+v", sr.Power)
+	}
+}
+
+func TestStats_LiveRuntimeStateTransitions(t *testing.T) {
+	s := NewStats("Qwen 4 - 35B", 30000)
+	defer s.Stop()
+	models := []ModelStatus{{ID: "Qwen 4 - 35B", Status: "loaded"}}
+
+	snap := s.Snapshot()
+	if got := ComputeRuntimeState(models, snap); got != "loaded_idle" {
+		t.Fatalf("initial state = %q, want loaded_idle", got)
+	}
+
+	s.BeginRequest(4096)
+	snap = s.Snapshot()
+	if snap.ActiveRequests != 1 || snap.ActivePhase != "prefilling" || snap.ActivePromptTokens != 4096 {
+		t.Fatalf("unexpected prefilling snapshot: %+v", snap)
+	}
+	if got := ComputeRuntimeState(models, snap); got != "prefilling" {
+		t.Fatalf("state during prefill = %q, want prefilling", got)
+	}
+
+	s.SetRequestPhase("generating", 4120)
+	s.UpdateLiveTPS(42.5, 610.0)
+	snap = s.Snapshot()
+	if snap.ActivePhase != "generating" || snap.ActivePromptTokens != 4120 || snap.LiveDecodeTPS != 42.5 {
+		t.Fatalf("unexpected generating snapshot: %+v", snap)
+	}
+	if got := ComputeRuntimeState(models, snap); got != "generating" {
+		t.Fatalf("state during generate = %q, want generating", got)
+	}
+
+	s.EndRequest()
+	snap = s.Snapshot()
+	if snap.ActiveRequests != 0 || snap.ActivePhase != "idle" || snap.ActivePromptTokens != 0 || snap.LiveDecodeTPS != 0 || snap.LivePromptTPS != 0 {
+		t.Fatalf("expected all live metrics zeroed after EndRequest, got %+v", snap)
+	}
+	if got := ComputeRuntimeState(models, snap); got != "loaded_idle" {
+		t.Fatalf("state after EndRequest = %q, want loaded_idle", got)
+	}
+
+	if got := ComputeRuntimeState([]ModelStatus{{ID: "Qwen 4 - 35B", Status: "loading"}}, snap); got != "loading" {
+		t.Fatalf("loading state = %q, want loading", got)
+	}
+	if got := ComputeRuntimeState([]ModelStatus{{ID: "Qwen 4 - 35B", Status: "unloaded"}}, snap); got != "unloaded" {
+		t.Fatalf("unloaded state = %q, want unloaded", got)
+	}
+}
+
+func TestGuard_ResetStatsEndpoint(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	g.Stats.RecordRequest("Qwen 4 - 35B", 8000)
+	g.Stats.RecordPerf(38.2, 420.0, 180.0)
+	g.Stats.RecordEvent("compact", "test compaction")
+
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// Reject missing Content-Type with 415
+	badReq, err := http.NewRequest(http.MethodPost, gs.URL+"/api/guard/reset-stats", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 without Content-Type, got %d", badResp.StatusCode)
+	}
+
+	st, body := postJSON(t, gs.URL+"/api/guard/reset-stats", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("reset-stats status=%d body=%s", st, string(body))
+	}
+	var snap StatsSnapshot
+	if err := json.Unmarshal(body, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.LastDecodeTPS != 0 || snap.PeakDecodeTPS != 0 || snap.LastPromptTokens != 0 || snap.TotalRequests != 0 {
+		t.Fatalf("expected historical counters cleared, got %+v", snap)
+	}
+	if len(g.Stats.Snapshot().Events) != 0 {
+		t.Fatalf("expected events cleared, got %d", len(g.Stats.Snapshot().Events))
 	}
 }

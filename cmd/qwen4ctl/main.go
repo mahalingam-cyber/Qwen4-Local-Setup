@@ -433,16 +433,28 @@ func cmdStatus(cfg config.Config) error {
 	if st.Guard.GuardEnabled {
 		guardState = "ON"
 	}
-	liveTPS := st.Metrics.PredictedTPS
-	if liveTPS == 0 {
-		liveTPS = st.Guard.LastDecodeTPS
+	liveTPS := st.Guard.LiveDecodeTPS
+	if liveTPS == 0 && st.Guard.ActiveRequests > 0 {
+		liveTPS = st.Metrics.PredictedTPS
 	}
+	fmt.Printf("State:   %s (active_requests=%d, phase=%s)\n",
+		st.Guard.RuntimeState, st.Guard.ActiveRequests, st.Guard.ActivePhase)
 	fmt.Printf("Guard:   %s | compact_at=%d | requests=%d | uptime=%ds\n",
 		guardState, st.Guard.CompactAt, st.Guard.TotalRequests, st.Guard.UptimeSeconds)
 	fmt.Printf("Model:   %s\n", st.Guard.ActiveModel)
 	fmt.Printf("TPS:     live=%.1f | last=%.1f | peak=%.1f tok/s | PP=%.0f | TTFT=%.0f ms\n",
 		liveTPS, st.Guard.LastDecodeTPS, st.Guard.PeakDecodeTPS, st.Guard.LastPromptTPS, st.Guard.LastTTFTMs)
-	fmt.Printf("Context: %d / %d tokens\n", st.Guard.LastPromptTokens, cfg.Ctx)
+	fmt.Printf("Context: active=%d / %d tokens | last=%d tokens\n",
+		st.Guard.ActivePromptTokens, cfg.Ctx, st.Guard.LastPromptTokens)
+	if st.Power.ModeLabel != "" {
+		if st.Power.BatteryPct >= 0 {
+			fmt.Printf("Power:   %s | battery=%d%% (%s) | governor=%s\n",
+				st.Power.ModeLabel, st.Power.BatteryPct, st.Power.BatteryStatus, st.Power.Governor)
+		} else {
+			fmt.Printf("Power:   %s | governor=%s\n",
+				st.Power.ModeLabel, st.Power.Governor)
+		}
+	}
 	if st.GPU.Available {
 		fmt.Printf("VRAM:    %d / %d MiB (util=%d%%, %.0fC, %.1fW, %d MHz)\n",
 			st.GPU.VRAMUsed, st.GPU.VRAMTotal, st.GPU.UtilPct, st.GPU.TempC, st.GPU.PowerW, st.GPU.SMClockMHz)
