@@ -344,3 +344,62 @@ func TestGuard_MemoriesAndTestPingAndTelemetryFields(t *testing.T) {
 		t.Fatalf("expected 0 memories after DELETE, got %d", len(items))
 	}
 }
+
+func TestGuard_ChildPortMetricsScraping(t *testing.T) {
+	if got := extractChildPort([]string{"--host", "127.0.0.1", "--port", "49875"}); got != 49875 {
+		t.Fatalf("extractChildPort(--port N) = %d, want 49875", got)
+	}
+	if got := extractChildPort([]string{"--port=49123"}); got != 49123 {
+		t.Fatalf("extractChildPort(--port=N) = %d, want 49123", got)
+	}
+	if got := extractChildPort([]string{"--port", "0"}); got != 0 {
+		t.Fatalf("extractChildPort(--port 0) = %d, want 0", got)
+	}
+
+	childSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte("# TYPE llamacpp:predicted_tokens_seconds gauge\nllamacpp:predicted_tokens_seconds 41.25\nllamacpp:prompt_tokens_seconds 512.5\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer childSrv.Close()
+
+	childPort := childSrv.URL[strings.LastIndex(childSrv.URL, ":")+1:]
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"data": [
+					{"id":"Spark X - 4B","status":{"value":"unloaded","args":["llama-server","--port","0"]}},
+					{"id":"Qwen 4 - 35B","status":{"value":"loaded","args":["llama-server","--host","127.0.0.1","--port",%q]}}
+				]
+			}`, childPort)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer routerSrv.Close()
+
+	g, err := New(routerSrv.URL, 65000, 42000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	resp, err := http.Get(gs.URL + "/api/guard/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var sr StatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
+		t.Fatal(err)
+	}
+	if !sr.Metrics.Available || sr.Metrics.PredictedTPS != 41.25 || sr.Metrics.PromptTPS != 512.5 {
+		t.Fatalf("expected child metrics (41.25, 512.5), got %+v", sr.Metrics)
+	}
+}

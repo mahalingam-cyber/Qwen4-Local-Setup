@@ -175,7 +175,7 @@ func DefaultConfig() Config {
 		CPUMaskBatch: envStr("CPU_MASK_BATCH", "0xFFFF"),
 		CPUStrict:    envInt("CPU_STRICT", 1),
 
-		Vision:        envBool("VISION", false),
+		Vision:        envBool("VISION", true),
 		MMProj:        os.Getenv("MMPROJ"),
 		MMProjOffload: envBool("MMPROJ_OFFLOAD", false),
 		IncludeVision: envBool("INCLUDE_VISION", false),

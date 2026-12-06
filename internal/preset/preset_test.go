@@ -40,6 +40,9 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 	if strings.Contains(ini, "mmproj =") {
 		t.Errorf("did not expect mmproj line when mmproj is empty")
 	}
+	if strings.Contains(ini, "cache-reuse") {
+		t.Errorf("did not expect inert cache-reuse line in generated models.ini:\n%s", ini)
+	}
 	if strings.Contains(ini, "[Spark X - 4B]") {
 		t.Errorf("did not expect Spark X - 4B when file does not exist")
 	}

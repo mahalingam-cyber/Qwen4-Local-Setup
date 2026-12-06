@@ -93,7 +93,6 @@ func BuildModelsINI(cfg config.Config, mmproj string) (string, []string) {
 	} else {
 		b.WriteString("cache-prompt = false\n")
 	}
-	fmt.Fprintf(&b, "cache-reuse = %d\n", cfg.CacheReuse)
 	fmt.Fprintf(&b, "cache-ram = %d\n", cfg.CacheRAMMiB)
 	if !cfg.ContBatching {
 		b.WriteString("no-cont-batching = true\n")
@@ -159,7 +158,6 @@ func writeSmallSection(b *strings.Builder, name, ggufPath, cpuMask, spec string,
 	b.WriteString("cpu-strict = 1\n")
 	b.WriteString("poll = 100\n")
 	b.WriteString("cache-prompt = true\n")
-	b.WriteString("cache-reuse = 256\n")
 	b.WriteString("cache-ram = 1024\n")
 	b.WriteString("reasoning-format = auto\n")
 	if !reasoningPreserve {

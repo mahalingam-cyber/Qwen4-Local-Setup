@@ -583,10 +583,28 @@ func clampPct(v float64) float64 {
 	return v
 }
 
-func (g *Guard) queryLlamaMetrics(ctx context.Context) LlamaMetrics {
+func (g *Guard) queryLlamaMetrics(ctx context.Context, childPort int) LlamaMetrics {
+	if childPort > 0 {
+		host := g.UpstreamURL.Hostname()
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		scheme := g.UpstreamURL.Scheme
+		if scheme == "" {
+			scheme = "http"
+		}
+		childTarget := fmt.Sprintf("%s://%s:%d/metrics", scheme, host, childPort)
+		if lm := g.fetchLlamaMetrics(ctx, childTarget); lm.Available {
+			return lm
+		}
+	}
+	upstreamTarget := strings.TrimRight(g.UpstreamURL.String(), "/") + "/metrics"
+	return g.fetchLlamaMetrics(ctx, upstreamTarget)
+}
+
+func (g *Guard) fetchLlamaMetrics(ctx context.Context, target string) LlamaMetrics {
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/metrics"
 	req, err := http.NewRequestWithContext(mctx, http.MethodGet, target, nil)
 	if err != nil {
 		return LlamaMetrics{Available: false}
@@ -615,42 +633,64 @@ func (g *Guard) queryLlamaMetrics(ctx context.Context) LlamaMetrics {
 	return lm
 }
 
-func (g *Guard) queryRouterModels(ctx context.Context) []ModelStatus {
+func extractChildPort(args []string) int {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--port" && i+1 < len(args) {
+			if p, err := strconv.Atoi(strings.TrimSpace(args[i+1])); err == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		} else if strings.HasPrefix(args[i], "--port=") {
+			if p, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(args[i], "--port="))); err == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		}
+	}
+	return 0
+}
+
+func (g *Guard) queryRouterModels(ctx context.Context) ([]ModelStatus, int) {
 	mctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/models"
 	req, err := http.NewRequestWithContext(mctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	resp, err := g.Client.Do(req)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, 0
 	}
 	var payload struct {
 		Data []struct {
 			ID     string `json:"id"`
 			Status struct {
-				Value string `json:"value"`
+				Value string   `json:"value"`
+				Args  []string `json:"args"`
 			} `json:"status"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload); err != nil {
-		return nil
+		return nil, 0
 	}
 	out := make([]ModelStatus, 0, len(payload.Data))
+	childPort := 0
 	for _, m := range payload.Data {
 		st := m.Status.Value
 		if st == "" {
 			st = "loaded"
 		}
 		out = append(out, ModelStatus{ID: m.ID, Status: st})
+		if st == "loaded" && childPort == 0 {
+			if p := extractChildPort(m.Status.Args); p > 0 {
+				childPort = p
+			}
+		}
 	}
-	return out
+	return out, childPort
 }
 
 func parsePromValue(text, prefix string) float64 {
@@ -677,14 +717,15 @@ func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
 		snap = g.Stats.Snapshot()
 		gpu, mem, cpu = g.Stats.TelemetrySnapshot()
 	}
-	lm := g.queryLlamaMetrics(ctx)
+	models, childPort := g.queryRouterModels(ctx)
+	lm := g.queryLlamaMetrics(ctx, childPort)
 	return StatusResponse{
 		Guard:   snap,
 		GPU:     gpu,
 		Memory:  mem,
 		CPU:     cpu,
 		Metrics: lm,
-		Models:  g.queryRouterModels(ctx),
+		Models:  models,
 	}
 }
 

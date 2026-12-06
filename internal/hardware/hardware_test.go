@@ -83,7 +83,7 @@ func TestIsProtectedDesktopProc(t *testing.T) {
 	}
 }
 
-func TestResolveMMProj_OptInVision(t *testing.T) {
+func TestResolveMMProj_DefaultVisionAndOptOut(t *testing.T) {
 	tmp := t.TempDir()
 	mm := filepath.Join(tmp, "mmproj-BF16.gguf")
 	if err := os.WriteFile(mm, []byte("stub"), 0o644); err != nil {
@@ -93,23 +93,23 @@ func TestResolveMMProj_OptInVision(t *testing.T) {
 	t.Setenv("VISION", "")
 	cfg := config.DefaultConfig()
 	cfg.ModelDir = tmp
-	if cfg.Vision {
-		t.Fatalf("expected Vision to default to false")
+	if !cfg.Vision {
+		t.Fatalf("expected Vision to default to true")
 	}
 	if cfg.GuardCompactAt != 42000 {
 		t.Fatalf("expected GuardCompactAt default 42000, got %d", cfg.GuardCompactAt)
 	}
-	if got := ResolveMMProj(&cfg); got != "" {
-		t.Fatalf("expected empty mmproj when Vision=false, got %q", got)
+	if got := ResolveMMProj(&cfg); got != mm {
+		t.Fatalf("expected %q when Vision=true, got %q", mm, got)
 	}
 
-	t.Setenv("VISION", "1")
-	cfgOn := config.DefaultConfig()
-	cfgOn.ModelDir = tmp
-	if !cfgOn.Vision {
-		t.Fatalf("expected Vision=true when VISION=1")
+	t.Setenv("VISION", "0")
+	cfgOff := config.DefaultConfig()
+	cfgOff.ModelDir = tmp
+	if cfgOff.Vision {
+		t.Fatalf("expected Vision=false when VISION=0")
 	}
-	if got := ResolveMMProj(&cfgOn); got != mm {
-		t.Fatalf("expected %q when VISION=1, got %q", mm, got)
+	if got := ResolveMMProj(&cfgOff); got != "" {
+		t.Fatalf("expected empty mmproj when VISION=0, got %q", got)
 	}
 }
