@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,10 +40,15 @@ const (
 	codeIndexCacheTTL    = 60 * time.Second
 )
 
-var closingToolDataRe = regexp.MustCompile(`(?i)</tool_data>`)
+var (
+	openingToolDataRe = regexp.MustCompile(`(?i)<tool_data`)
+	closingToolDataRe = regexp.MustCompile(`(?i)</tool_data>`)
+	errInvalidJSONRPC = errors.New("invalid JSON-RPC response from code-index-mcp")
+)
 
 func escapeToolData(s string) string {
-	return closingToolDataRe.ReplaceAllString(s, "&lt;/tool_data&gt;")
+	s = closingToolDataRe.ReplaceAllString(s, "&lt;/tool_data&gt;")
+	return openingToolDataRe.ReplaceAllString(s, "&lt;tool_data")
 }
 
 func wrapToolData(source, content string) string {
@@ -211,8 +217,13 @@ func (g *Guard) forwardCodeIndexCall(ctx context.Context, req rpcRequest) ([]byt
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("code-index-mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	if !json.Valid(body) {
-		return nil, fmt.Errorf("invalid JSON response from code-index-mcp")
+	var env struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.JSONRPC != "2.0" || (len(env.Result) == 0 && len(env.Error) == 0) {
+		return nil, errInvalidJSONRPC
 	}
 	return body, nil
 }
@@ -243,7 +254,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "5.1.2",
+				"version": "5.1.3",
 			},
 		}, nil)
 	case "tools/list":
@@ -377,6 +388,10 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			if g.isForwardedCodeIndexTool(r.Context(), p.Name) {
 				rawResp, err := g.forwardCodeIndexCall(r.Context(), req)
 				if err != nil {
+					if errors.Is(err, errInvalidJSONRPC) {
+						writeRPC(w, req.ID, nil, &rpcError{Code: -32603, Message: err.Error()})
+						return
+					}
 					writeRPC(w, req.ID, map[string]any{
 						"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("code-index-mcp error: %v", err)}},
 						"isError": true,

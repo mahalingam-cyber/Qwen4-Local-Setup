@@ -1081,12 +1081,65 @@ func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
 	}
 }
 
+func (g *Guard) runStatusSampler() {
+	if g == nil || g.statusStopCh == nil {
+		return
+	}
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.statusStopCh:
+			return
+		case <-ticker.C:
+			g.refreshStatusCache(context.Background())
+		}
+	}
+}
+
+func (g *Guard) stopStatusSampler() {
+	if g == nil || g.statusStopCh == nil {
+		return
+	}
+	g.statusStopOnce.Do(func() {
+		close(g.statusStopCh)
+	})
+}
+
+func (g *Guard) refreshStatusCache(ctx context.Context) StatusResponse {
+	g.statusRefreshMu.Lock()
+	defer g.statusRefreshMu.Unlock()
+	res := g.buildStatusResponse(ctx)
+	g.statusMu.Lock()
+	g.cachedStatus = res
+	g.statusCached = true
+	g.statusMu.Unlock()
+	return res
+}
+
+func (g *Guard) getStatusResponse(ctx context.Context) StatusResponse {
+	g.statusMu.RLock()
+	cached := g.cachedStatus
+	ok := g.statusCached
+	g.statusMu.RUnlock()
+	if !ok {
+		return g.refreshStatusCache(ctx)
+	}
+	if g.Stats != nil {
+		snap := g.Stats.Snapshot()
+		snap.Ctx = g.CtxLimit
+		snap.RuntimeState = ComputeRuntimeState(cached.Models, snap)
+		cached.Guard = snap
+	}
+	return cached
+}
+
 func (g *Guard) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	res := g.buildStatusResponse(r.Context())
+	res := g.getStatusResponse(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -1102,7 +1155,7 @@ func (g *Guard) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 
 	send := func() bool {
-		raw, err := json.Marshal(g.buildStatusResponse(r.Context()))
+		raw, err := json.Marshal(g.getStatusResponse(r.Context()))
 		if err != nil {
 			return false
 		}
@@ -1193,14 +1246,18 @@ func (g *Guard) handleTraces(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if g.Traces == nil {
+	g.tracesMu.RLock()
+	tr := g.Traces
+	if tr == nil {
+		g.tracesMu.RUnlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"summary": telemetry.Summary{},
 			"traces":  []telemetry.TraceRecord{},
 		})
 		return
 	}
-	summary, traces, err := g.Traces.Query(limit)
+	summary, traces, err := tr.Query(limit)
+	g.tracesMu.RUnlock()
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
@@ -1281,7 +1338,9 @@ func (g *Guard) handleMemories(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 			return
 		}
-		g.Stats.RecordEvent("memory", fmt.Sprintf("cleared %d project memory (%s)", n, target))
+		if g.Stats != nil {
+			g.Stats.RecordEvent("memory", fmt.Sprintf("cleared %d project memory (%s)", n, target))
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"cleared": n})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1297,7 +1356,10 @@ func (g *Guard) handleTestPing(w http.ResponseWriter, r *http.Request) {
 		g.Stats.BeginRequest(0)
 		defer g.Stats.EndRequest()
 	}
-	model := g.Stats.GetActiveModel()
+	model := "Qwen 4 - 35B"
+	if g.Stats != nil {
+		model = g.Stats.GetActiveModel()
+	}
 	payload := map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": "Reply with OK."}},

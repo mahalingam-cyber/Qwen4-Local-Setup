@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/qwen4-local/qwen4ctl/internal/archive"
+	"github.com/qwen4-local/qwen4ctl/internal/telemetry"
 )
 
 func TestMain(m *testing.M) {
@@ -140,7 +141,7 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 		t.Fatalf("expected 8196 budget, got %v", ctk["thinking_budget_tokens"])
 	}
 
-	// 25K..45K -> 4096
+	// 25K..45K -> stays pinned at 8196 (KV prefix cache stability)
 	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
 		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("x", 102000)}},
@@ -149,11 +150,11 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 		t.Fatalf("status=%d", st)
 	}
 	ctk = m.captured[1]["chat_template_kwargs"].(map[string]any)
-	if int(ctk["thinking_budget_tokens"].(float64)) != 4096 {
-		t.Fatalf("expected 4096 budget, got %v", ctk["thinking_budget_tokens"])
+	if int(ctk["thinking_budget_tokens"].(float64)) != 8196 {
+		t.Fatalf("expected pinned 8196 budget across 25K+, got %v", ctk["thinking_budget_tokens"])
 	}
 
-	// >45K -> 2048
+	// >45K -> stays pinned at 8196, and explicit client value is honored
 	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
 		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("y", 180000)}},
@@ -162,8 +163,21 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 		t.Fatalf("status=%d", st)
 	}
 	ctk = m.captured[2]["chat_template_kwargs"].(map[string]any)
+	if int(ctk["thinking_budget_tokens"].(float64)) != 8196 {
+		t.Fatalf("expected pinned 8196 budget across 45K+, got %v", ctk["thinking_budget_tokens"])
+	}
+
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":                "Qwen 4 - 35B",
+		"chat_template_kwargs": map[string]any{"thinking_budget_tokens": 2048},
+		"messages":             []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	ctk = m.captured[3]["chat_template_kwargs"].(map[string]any)
 	if int(ctk["thinking_budget_tokens"].(float64)) != 2048 {
-		t.Fatalf("expected 2048 budget, got %v", ctk["thinking_budget_tokens"])
+		t.Fatalf("expected explicit client budget 2048 preserved, got %v", ctk["thinking_budget_tokens"])
 	}
 
 	// Small explicit max_tokens / max_completion_tokens must NOT be inflated to 512
@@ -176,7 +190,7 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("status=%d", st)
 	}
-	reqSmall := m.captured[3]
+	reqSmall := m.captured[4]
 	if got := int(reqSmall["max_tokens"].(float64)); got != 16 {
 		t.Fatalf("expected max_tokens=16 preserved, got %d", got)
 	}
@@ -818,5 +832,136 @@ func TestGuard_CSRFOriginHostAndContentTypeHardening(t *testing.T) {
 	_ = dResp.Body.Close()
 	if dResp.Header.Get("X-Content-Type-Options") != "nosniff" || dResp.Header.Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("missing security headers on /dashboard: %+v", dResp.Header)
+	}
+}
+
+func TestGuard_SetTracesConcurrentRace(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 70000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				g.SetTraces(telemetry.NewStore(filepath.Join(dir, fmt.Sprintf("s-%d-%d", idx, j))))
+			}
+		}(i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+					"model":    "Qwen 4 - 35B",
+					"messages": []map[string]any{{"role": "user", "content": "race check"}},
+				})
+				resp, err := http.Get(gs.URL + "/api/guard/traces?limit=10")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestGuard_SSEErrorDoneAfterCompacting(t *testing.T) {
+	_, up := newMockUpstream()
+	upURL := up.URL
+	up.Close() // Force upstream dial failure after compaction emits ": compacting"
+
+	g, err := New(upURL, 70000, 16000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	var msgs []map[string]any
+	for i := 0; i < 8; i++ {
+		msgs = append(msgs,
+			map[string]any{"role": "user", "content": fmt.Sprintf("turn %d %s", i, strings.Repeat("a", 8000))},
+			map[string]any{"role": "assistant", "content": fmt.Sprintf("reply %d %s", i, strings.Repeat("b", 8000))},
+		)
+	}
+	msgs = append(msgs, map[string]any{"role": "user", "content": "final"})
+
+	st, raw := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": msgs,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200 OK SSE stream after : compacting, got %d", st)
+	}
+	body := string(raw)
+	if !strings.Contains(body, ": compacting") {
+		t.Fatalf("expected : compacting frame, got %q", body)
+	}
+	if !strings.Contains(body, `"error"`) {
+		t.Fatalf("expected SSE error frame on upstream failure, got %q", body)
+	}
+	if !strings.Contains(body, "data: [DONE]\n\n") {
+		t.Fatalf("expected data: [DONE] terminator after SSE error frame, got %q", body)
+	}
+}
+
+func TestGuard_APIKeyAuth(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 70000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.APIKey = "secret-test-key"
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// Unauthenticated API/MCP routes must be rejected with 401
+	for _, ep := range []string{"/api/guard/status", "/mcp"} {
+		resp, err := http.Get(gs.URL + ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated %s, got %d", ep, resp.StatusCode)
+		}
+	}
+
+	// Authenticated request succeeds
+	req, _ := http.NewRequest(http.MethodGet, gs.URL+"/api/guard/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-test-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d", resp.StatusCode)
+	}
+
+	// Dashboard remains accessible without Bearer token
+	dResp, err := http.Get(gs.URL + "/dashboard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dResp.Body.Close()
+	if dResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /dashboard, got %d", dResp.StatusCode)
 	}
 }

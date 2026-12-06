@@ -128,6 +128,29 @@ func (g *Guard) stopSlotTimers() {
 	g.slotMu.Unlock()
 }
 
+// BeginSlotSession marks sessionID as having an active in-flight request on slot 0
+// and returns a release function to be deferred when the request completes.
+func (g *Guard) BeginSlotSession(sessionID string) func() {
+	if g == nil || strings.TrimSpace(sessionID) == "" {
+		return func() {}
+	}
+	g.slotMu.Lock()
+	if g.slotActive == nil {
+		g.slotActive = make(map[string]int)
+	}
+	g.slotActive[sessionID]++
+	g.slotMu.Unlock()
+	return func() {
+		g.slotMu.Lock()
+		if g.slotActive[sessionID] <= 1 {
+			delete(g.slotActive, sessionID)
+		} else {
+			g.slotActive[sessionID]--
+		}
+		g.slotMu.Unlock()
+	}
+}
+
 // ScheduleSlotSave resets a 60s idle timer that saves the active KV slot once the session pauses.
 func (g *Guard) ScheduleSlotSave(sessionID string) {
 	if g == nil || strings.TrimSpace(g.SlotSaveDir) == "" || strings.TrimSpace(sessionID) == "" {
@@ -148,9 +171,16 @@ func (g *Guard) ScheduleSlotSave(sessionID string) {
 	if prev, ok := g.slotIdleTimers[sessionID]; ok && prev != nil {
 		prev.Stop()
 	}
-	g.slotIdleTimers[sessionID] = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		g.slotMu.Lock()
+		if cur, ok := g.slotIdleTimers[sessionID]; ok && cur == timer {
+			delete(g.slotIdleTimers, sessionID)
+		}
+		g.slotMu.Unlock()
 		g.SaveSlotAsync(sessionID)
 	})
+	g.slotIdleTimers[sessionID] = timer
 	g.slotMu.Unlock()
 }
 
@@ -181,7 +211,6 @@ func (g *Guard) SaveSlotAsync(sessionID string) {
 		g.slotMu.Unlock()
 		return
 	}
-	g.slotLastSave[sessionID] = time.Now()
 	g.slotMu.Unlock()
 
 	go func() {
@@ -201,6 +230,12 @@ func (g *Guard) SaveSlotAsync(sessionID string) {
 			log.Printf("[guard] slot save warning (%s): %v", filename, err)
 			return
 		}
+		g.slotMu.Lock()
+		if g.slotLastSave == nil {
+			g.slotLastSave = make(map[string]time.Time)
+		}
+		g.slotLastSave[sessionID] = time.Now()
+		g.slotMu.Unlock()
 		log.Printf("[guard] saved KV slot %s on child :%d (session=%s)", filename, childPort, sessionID)
 		if g.Stats != nil {
 			g.Stats.RecordEvent("slot_save", fmt.Sprintf("saved %s on child :%d (session=%s)", filename, childPort, sessionID))
@@ -233,6 +268,12 @@ func (g *Guard) MaybeRestoreSlot(ctx context.Context, sessionID string) {
 	if g.slotClosed {
 		g.slotMu.Unlock()
 		return
+	}
+	for activeSess, count := range g.slotActive {
+		if count > 0 && activeSess != sessionID {
+			g.slotMu.Unlock()
+			return
+		}
 	}
 	if g.slotRestoredPort == nil {
 		g.slotRestoredPort = make(map[string]int)

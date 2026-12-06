@@ -28,6 +28,7 @@ type Config struct {
 	Port            int
 	Guard           bool
 	UpstreamPort    int
+	GuardCtx        int
 	GuardCompactAt  int
 	CodeIndexMCPURL string
 	APIKey          string
@@ -111,10 +112,8 @@ func DefaultConfig() Config {
 	}
 
 	compactAt := envInt("COMPACT_AT", 30000)
-	ctx := envInt("CTX", 0)
-	if ctx <= 0 {
-		ctx = envInt("GUARD_CTX", 70000)
-	}
+	ctx := envInt("CTX", 70000)
+	guardCtx := envInt("GUARD_CTX", ctx)
 
 	return Config{
 		HomeDir:        home,
@@ -136,6 +135,7 @@ func DefaultConfig() Config {
 		Port:           envInt("PORT", 4026),
 		Guard:          envBool("GUARD", true),
 		UpstreamPort:    envInt("UPSTREAM_PORT", 4027),
+		GuardCtx:        guardCtx,
 		GuardCompactAt:  envInt("GUARD_COMPACT_AT", compactAt),
 		CodeIndexMCPURL: envStr("QWEN4_CODE_INDEX_MCP", "http://127.0.0.1:4028/mcp"),
 		APIKey:         os.Getenv("QWEN4_API_KEY"),

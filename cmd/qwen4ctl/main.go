@@ -304,11 +304,12 @@ func cmdRun(cfg config.Config) error {
 	}
 
 	upstreamBase := fmt.Sprintf("http://%s:%d", cfg.Host, cfg.UpstreamPort)
-	g, err := guard.New(upstreamBase, cfg.Ctx, cfg.GuardCompactAt)
+	g, err := guard.New(upstreamBase, cfg.GuardCtx, cfg.GuardCompactAt)
 	if err != nil {
 		stopLlama()
 		return err
 	}
+	g.APIKey = cfg.APIKey
 	g.CodeIndexMCPURL = cfg.CodeIndexMCPURL
 	g.LoopbackOnly = guard.IsLoopbackHost(cfg.Host)
 	g.SlotSaveDir = cfg.SlotSaveDir

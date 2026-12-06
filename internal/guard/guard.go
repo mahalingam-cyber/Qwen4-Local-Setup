@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,10 +59,12 @@ type Guard struct {
 	Stats             *Stats
 	Memory            *memory.Store
 	Archive           *archive.Store
+	tracesMu          sync.RWMutex
 	Traces            *telemetry.Store
 	SlotSaveDir       string
 	Cloud             CloudConfig
 	CodeIndexMCPURL   string
+	APIKey            string
 	LoopbackOnly      bool
 	mcpHubClient      *http.Client
 	mcpCacheMu        sync.Mutex
@@ -77,6 +79,7 @@ type Guard struct {
 	slotRestoredPort map[string]int
 	slotLastSave     map[string]time.Time
 	slotIdleTimers   map[string]*time.Timer
+	slotActive       map[string]int
 	slotClient       *http.Client
 	slotIdleDelay    time.Duration
 	slotSaveCooldown time.Duration
@@ -88,6 +91,13 @@ type Guard struct {
 	epochMu    sync.Mutex
 	epochCache map[string]compactionEpoch
 	epochOrder []string
+
+	statusMu        sync.RWMutex
+	statusRefreshMu sync.Mutex
+	cachedStatus    StatusResponse
+	statusCached    bool
+	statusStopOnce  sync.Once
+	statusStopCh    chan struct{}
 }
 
 // Close releases background resources held by Guard (telemetry sampler, slot timers, trace writer).
@@ -95,6 +105,7 @@ func (g *Guard) Close() {
 	if g == nil {
 		return
 	}
+	g.stopStatusSampler()
 	g.slotMu.Lock()
 	g.slotClosed = true
 	g.slotMu.Unlock()
@@ -102,8 +113,12 @@ func (g *Guard) Close() {
 	if g.Stats != nil {
 		g.Stats.Stop()
 	}
-	if g.Traces != nil {
-		g.Traces.Close()
+	g.tracesMu.Lock()
+	oldTraces := g.Traces
+	g.Traces = nil
+	g.tracesMu.Unlock()
+	if oldTraces != nil {
+		oldTraces.Close()
 	}
 }
 
@@ -112,10 +127,13 @@ func (g *Guard) SetTraces(st *telemetry.Store) {
 	if g == nil {
 		return
 	}
-	if g.Traces != nil && g.Traces != st {
-		g.Traces.Close()
-	}
+	g.tracesMu.Lock()
+	old := g.Traces
 	g.Traces = st
+	g.tracesMu.Unlock()
+	if old != nil && old != st {
+		old.Close()
+	}
 }
 
 // New creates a Guard reverse proxy targeting upstreamBaseURL (e.g. http://127.0.0.1:4027)
@@ -152,11 +170,6 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 	}
 	if ctxLimit <= 0 {
 		ctxLimit = 70000
-		if raw := strings.TrimSpace(os.Getenv("GUARD_CTX")); raw != "" {
-			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-				ctxLimit = v
-			}
-		}
 	}
 	stats := NewStats("Qwen 4 - 35B", compactAt)
 	stats.SetCtx(ctxLimit)
@@ -174,6 +187,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		SlotSaveDir:       DefaultSlotDir(),
 		Cloud:             CloudConfigFromEnv(),
 		CodeIndexMCPURL:   codeIndexURL,
+		APIKey:            strings.TrimSpace(os.Getenv("QWEN4_API_KEY")),
 		LoopbackOnly:      true,
 		mcpHubClient:      mcpHubClient,
 		keepaliveInterval: 10 * time.Second,
@@ -182,12 +196,15 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		slotRestoredPort:  make(map[string]int),
 		slotLastSave:      make(map[string]time.Time),
 		slotIdleTimers:    make(map[string]*time.Timer),
+		slotActive:        make(map[string]int),
 		slotClient:        newDirectSlotClient(slotSaveTimeout),
 		slotIdleDelay:     defaultSlotIdleDelay,
 		slotSaveCooldown:  defaultSlotSaveCooldown,
 		loopHistory:       make(map[string][]string),
 		epochCache:        make(map[string]compactionEpoch),
+		statusStopCh:      make(chan struct{}),
 	}
+	go g.runStatusSampler()
 
 	rp := httputil.NewSingleHostReverseProxy(u)
 	rp.Transport = transport
@@ -298,6 +315,16 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
+	isDashboard := r.URL.Path == "/dashboard" || strings.HasPrefix(r.URL.Path, "/dashboard/")
+	if g.APIKey != "" && !isDashboard {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[len(prefix):])), []byte(g.APIKey)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
 	if r.Method == http.MethodPost && requiresJSONContentType(r.URL.Path) {
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 		if !strings.HasPrefix(ct, "application/json") {
@@ -398,6 +425,10 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 					if updated, err := json.Marshal(body); err == nil {
 						raw = updated
+					}
+					if meta.SessionID != "" {
+						releaseSlot := g.BeginSlotSession(meta.SessionID)
+						defer releaseSlot()
 					}
 				} else if g.Stats != nil {
 					model, _ := body["model"].(string)
@@ -1199,20 +1230,13 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 		thinkingOff = true
 	}
 	if !thinkingOff {
-		var budget int
-		switch {
-		case est < 25000:
-			budget = 8196
-		case est <= 45000:
-			budget = 4096
-		default:
-			budget = 2048
-		}
 		if ctk == nil {
 			ctk = make(map[string]any)
 			body["chat_template_kwargs"] = ctk
 		}
-		ctk["thinking_budget_tokens"] = budget
+		if v, exists := ctk["thinking_budget_tokens"]; !exists || v == nil {
+			ctk["thinking_budget_tokens"] = 8196
+		}
 	}
 
 	if len(messages) > 0 {
@@ -1369,6 +1393,7 @@ func (g *Guard) recordTurnTelemetry(meta *turnTelemetry) {
 	if g.Stats != nil && (meta.DecodeTPS > 0 || meta.TTFTMs > 0) {
 		g.Stats.RecordPerf(meta.DecodeTPS, 0, meta.TTFTMs)
 	}
+	g.tracesMu.RLock()
 	if g.Traces != nil {
 		g.Traces.Record(telemetry.TraceRecord{
 			Timestamp:           time.Now().UTC().Format(time.RFC3339Nano),
@@ -1391,6 +1416,7 @@ func (g *Guard) recordTurnTelemetry(meta *turnTelemetry) {
 			Aborted:             meta.Aborted,
 		})
 	}
+	g.tracesMu.RUnlock()
 	if meta.SessionID != "" && IsQwen4Model(meta.Model) && meta.StatusCode == http.StatusOK && !meta.Aborted {
 		g.ScheduleSlotSave(meta.SessionID)
 	}
@@ -1447,6 +1473,7 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 			meta.StatusCode = http.StatusBadGateway
 		}
 		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", err.Error())
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -1518,6 +1545,7 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 					meta.StatusCode = http.StatusBadGateway
 				}
 				_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q,\"type\":\"guard_error\"}}\n\n", res.err.Error())
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -1541,6 +1569,7 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream HTTP %d: %s\"}}\n\n", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		if flusher != nil {
 			flusher.Flush()
 		}
