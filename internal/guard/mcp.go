@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/qwen4-local/qwen4ctl/internal/archive"
 )
 
 type rpcRequest struct {
@@ -20,7 +22,7 @@ type rpcRequest struct {
 
 type rpcResponse struct {
 	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id,omitempty"`
+	ID      any       `json:"id"`
 	Result  any       `json:"result,omitempty"`
 	Error   *rpcError `json:"error,omitempty"`
 }
@@ -43,6 +45,21 @@ func isCodeIndexTool(name string) bool {
 	default:
 		return false
 	}
+}
+
+func (g *Guard) isForwardedCodeIndexTool(ctx context.Context, name string) bool {
+	if name == "" || name == "get_runtime_health" || name == "recall_archive" {
+		return false
+	}
+	if isCodeIndexTool(name) {
+		return true
+	}
+	for _, rt := range g.fetchCodeIndexTools(ctx) {
+		if n, _ := rt["name"].(string); n == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Guard) getMCPHubClient() *http.Client {
@@ -165,7 +182,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// JSON-RPC notifications (no id) require no response body
-	if req.ID == nil && stringsTrimPrefix(req.Method, "notifications/") {
+	if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -179,7 +196,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "4.1.1",
+				"version": "4.1.2",
 			},
 		}, nil)
 	case "tools/list":
@@ -247,9 +264,6 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 				}, nil)
 				return
 			}
-			t0 := time.Now()
-			txt, err := g.Archive.Recall(a.Ref, a.Query, a.SessionID, a.MaxChars)
-			elapsedMs := float64(time.Since(t0).Microseconds()) / 1000.0
 			targetLabel := strings.TrimSpace(a.Ref)
 			if targetLabel != "" {
 				targetLabel = "ref=" + targetLabel
@@ -258,6 +272,18 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			} else {
 				targetLabel = "ref=list"
 			}
+			effectiveMax := a.MaxChars
+			if effectiveMax <= 0 || effectiveMax > archive.DefaultMaxRecallChars {
+				effectiveMax = archive.DefaultMaxRecallChars
+			}
+			headerReserve := len("[recall_archive  elapsed_ms=99999.99]\n") + len(targetLabel)
+			recallLimit := effectiveMax - headerReserve
+			if recallLimit < 1 {
+				recallLimit = 1
+			}
+			t0 := time.Now()
+			txt, err := g.Archive.Recall(a.Ref, a.Query, a.SessionID, recallLimit)
+			elapsedMs := float64(time.Since(t0).Microseconds()) / 1000.0
 			if err != nil {
 				if g.Stats != nil {
 					g.Stats.RecordEvent("recall", fmt.Sprintf("%s | %.2f ms (error)", targetLabel, elapsedMs))
@@ -272,12 +298,20 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 				g.Stats.RecordEvent("recall", fmt.Sprintf("%s | %.2f ms", targetLabel, elapsedMs))
 			}
 			header := fmt.Sprintf("[recall_archive %s elapsed_ms=%.2f]", targetLabel, elapsedMs)
+			out := header + "\n" + txt
+			if len(out) > effectiveMax {
+				cut := effectiveMax
+				for cut > 0 && (out[cut]&0xC0) == 0x80 {
+					cut--
+				}
+				out = out[:cut]
+			}
 			writeRPC(w, req.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": header + "\n" + txt}},
+				"content": []map[string]any{{"type": "text", "text": out}},
 				"isError": false,
 			}, nil)
 		default:
-			if isCodeIndexTool(p.Name) {
+			if g.isForwardedCodeIndexTool(r.Context(), p.Name) {
 				rawResp, err := g.forwardCodeIndexCall(r.Context(), req)
 				if err != nil {
 					writeRPC(w, req.ID, map[string]any{
@@ -295,10 +329,6 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeRPC(w, req.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method})
 	}
-}
-
-func stringsTrimPrefix(s, prefix string) bool {
-	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
 }
 
 func writeRPC(w http.ResponseWriter, id any, result any, rpcErr *rpcError) {

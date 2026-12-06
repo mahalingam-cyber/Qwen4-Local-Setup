@@ -384,7 +384,8 @@ func TestGuard_LoopHistoryCapAndMaxBytesAndRace(t *testing.T) {
 	}
 
 	// Reject oversized body > 64 MiB with 413
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.LimitReader(zeroReader{}, maxChatBodyBytes+1))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4026/v1/chat/completions", io.LimitReader(zeroReader{}, maxChatBodyBytes+1))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -699,5 +700,90 @@ func TestGuard_StickyEpochCompaction(t *testing.T) {
 	prefix2Cur, _ := json.Marshal(curEpoch2Msgs[:3])
 	if !bytes.Equal(prefix2Cur, prefix2) {
 		t.Fatalf("turn N+5 did not keep Epoch 2 byte-for-byte identical prefix")
+	}
+
+	// Verify Epoch 2 seed preserved original Goal from Turn 1 rather than overwriting with "[Context Compacted Summary]"
+	epoch2Seed := epoch2Msgs[1].(map[string]any)["content"].(string)
+	if !strings.Contains(epoch2Seed, "- Goal: Goal: keep KV cache at 95%+ in internal/guard/guard.go.") {
+		t.Fatalf("Epoch 2 seed lost original Turn 1 Goal:\n%s", epoch2Seed)
+	}
+	if strings.Contains(epoch2Seed, "- Goal: [Context Compacted Summary]") {
+		t.Fatalf("Epoch 2 seed overwrote Goal with previous seed header:\n%s", epoch2Seed)
+	}
+}
+
+func TestGuard_CSRFOriginHostAndContentTypeHardening(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// 1. Non-loopback Host header rejected with 403 when LoopbackOnly=true
+	badHostReq := httptest.NewRequest(http.MethodGet, "http://evil.example.com:4026/api/guard/status", nil)
+	badHostRec := httptest.NewRecorder()
+	g.ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback Host, got %d", badHostRec.Code)
+	}
+
+	// 2. Cross-site Origin rejected with 403; matching localhost/127.0.0.1 Origin allowed
+	for _, badOrigin := range []string{"https://evil.com", "http://evil.com:4026", "http://127.0.0.1:9999", "null"} {
+		req, _ := http.NewRequest(http.MethodPost, gs.URL+"/api/guard/config", bytes.NewReader([]byte(`{"guard_enabled":false}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", badOrigin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin=%q, got %d", badOrigin, resp.StatusCode)
+		}
+	}
+
+	goodReq, _ := http.NewRequest(http.MethodPost, gs.URL+"/api/guard/config", bytes.NewReader([]byte(`{"guard_enabled":true}`)))
+	goodReq.Header.Set("Content-Type", "application/json")
+	goodReq.Header.Set("Origin", gs.URL)
+	goodResp, err := http.DefaultClient.Do(goodReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for matching Origin=%q, got %d", gs.URL, goodResp.StatusCode)
+	}
+
+	// 3. CORS simple-request Content-Type (text/plain or empty) on POST endpoints rejected with 415
+	for _, ep := range []string{"/api/guard/config", "/api/guard/test-ping", "/mcp", "/v1/chat/completions"} {
+		for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded"} {
+			req, _ := http.NewRequest(http.MethodPost, gs.URL+ep, bytes.NewReader([]byte(`{}`)))
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnsupportedMediaType {
+				t.Fatalf("expected 415 for POST %s Content-Type=%q, got %d", ep, ct, resp.StatusCode)
+			}
+		}
+	}
+
+	// 4. Dashboard sets security headers
+	dResp, err := http.Get(gs.URL + "/dashboard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dResp.Body.Close()
+	if dResp.Header.Get("X-Content-Type-Options") != "nosniff" || dResp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers on /dashboard: %+v", dResp.Header)
 	}
 }

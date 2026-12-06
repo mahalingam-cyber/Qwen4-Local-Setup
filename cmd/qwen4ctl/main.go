@@ -294,6 +294,7 @@ func cmdRun(cfg config.Config) error {
 		return err
 	}
 	g.CodeIndexMCPURL = cfg.CodeIndexMCPURL
+	g.LoopbackOnly = guard.IsLoopbackHost(cfg.Host)
 	defer g.Close()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)

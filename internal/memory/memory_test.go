@@ -64,6 +64,20 @@ func TestStoreSaveLoadListClear(t *testing.T) {
 		t.Fatalf("expected nil for expired memory, got %+v (err=%v)", expired, err)
 	}
 
+	// Path traversal targets must be rejected
+	outsideFile := filepath.Join(filepath.Dir(dir), "outside_secret.json")
+	if err := os.WriteFile(outsideFile, []byte(`{"keep":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"../../etc/passwd", "../outside_secret", `..\outside_secret`, ".", ".."} {
+		if _, err := st.Clear(bad); err == nil {
+			t.Fatalf("expected Clear(%q) to fail with path traversal error", bad)
+		}
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside file should remain untouched: %v", err)
+	}
+
 	// Clear single key
 	n, err := st.Clear(ProjectKey("/home/dev/repo-a"))
 	if err != nil || n != 1 {

@@ -15,6 +15,8 @@ func (g *Guard) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
 		http.Error(w, "dashboard bundle missing", http.StatusInternalServerError)
@@ -49,6 +51,7 @@ func (g *Guard) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(indexBytes)

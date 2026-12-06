@@ -35,6 +35,7 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 						{"name": "repo_map", "description": "repo tree", "inputSchema": map[string]any{"type": "object"}},
 						{"name": "search_symbols", "description": "symbol search", "inputSchema": map[string]any{"type": "object"}},
 						{"name": "get_slice", "description": "file slice", "inputSchema": map[string]any{"type": "object"}},
+						{"name": "custom_index_tool", "description": "dynamic tool", "inputSchema": map[string]any{"type": "object"}},
 					},
 				},
 			})
@@ -168,8 +169,46 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 		t.Fatalf("expected path traversal rejection with isError:true, got st=%d raw=%s", st, string(raw))
 	}
 
-	// 5. tools/call proxied to code-index-mcp
-	for _, toolName := range []string{"repo_map", "search_symbols", "get_slice"} {
+	// 4b. Verify recall_archive strictly respects max_chars even with header
+	st, raw = postJSON(t, gs.URL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      41,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "recall_archive",
+			"arguments": map[string]any{"ref": ref, "max_chars": 90},
+		},
+	})
+	if st != 200 {
+		t.Fatalf("recall_archive max_chars=90 status=%d", st)
+	}
+	var capResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &capResp); err != nil || len(capResp.Result.Content) == 0 {
+		t.Fatalf("unmarshal capResp failed: %v", err)
+	}
+	if len(capResp.Result.Content[0].Text) > 90 {
+		t.Fatalf("recall_archive exceeded max_chars=90: got len=%d", len(capResp.Result.Content[0].Text))
+	}
+
+	// 4c. Invalid JSON parse error must include "id":null per JSON-RPC 2.0
+	badResp, err := http.Post(gs.URL+"/mcp", "application/json", strings.NewReader("{bad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRaw, _ := io.ReadAll(badResp.Body)
+	_ = badResp.Body.Close()
+	if !strings.Contains(string(badRaw), `"id":null`) {
+		t.Fatalf("expected \"id\":null on parse error, got %s", string(badRaw))
+	}
+
+	// 5. tools/call proxied to code-index-mcp (including dynamically discovered tools)
+	for _, toolName := range []string{"repo_map", "search_symbols", "get_slice", "custom_index_tool"} {
 		st, raw = postJSON(t, gs.URL+"/mcp", map[string]any{
 			"jsonrpc": "2.0",
 			"id":      7,

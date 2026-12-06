@@ -236,4 +236,15 @@ func TestStore_HotCacheSpeedColdDiskLossless35KAndEviction(t *testing.T) {
 	if err != nil || !strings.HasPrefix(gotEvicted, "CHUNK_00_") {
 		t.Fatalf("expected evicted entry to recall from disk fallback, got err=%v prefix=%q", err, gotEvicted[:32])
 	}
+
+	// 4. Cold-disk search handles single lines > 4 MiB without bufio.Scanner ErrTooLong
+	hugeLine := strings.Repeat("X", 5*1024*1024) + "_HUGE_5MB_NEEDLE\n"
+	if _, _, err := st.SaveToolOutput("sess_huge_line", hugeLine); err != nil {
+		t.Fatal(err)
+	}
+	coldHuge := NewStore(base)
+	gotHuge, err := coldHuge.Recall("", "HUGE_5MB_NEEDLE", "sess_huge_line", 12000)
+	if err != nil || !strings.Contains(gotHuge, "sess_huge_line") {
+		t.Fatalf("expected cold-disk recall on >4 MiB line, got err=%v res=%q", err, gotHuge)
+	}
 }

@@ -475,7 +475,10 @@ export default function App() {
     setPingBusy(true);
     setPingText("Testing...");
     try {
-      const r = await fetch("/api/guard/test-ping", { method: "POST" });
+      const r = await fetch("/api/guard/test-ping", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
       const d = (await r.json()) as { decode_tps?: number; ttft_ms?: number; error?: string };
       setPingText(r.ok ? `${(d.decode_tps || 0).toFixed(1)} tok/s · ${(d.ttft_ms || 0).toFixed(0)}ms` : d.error || "Failed");
     } catch {
@@ -617,7 +620,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v4.0
+                v4.1.2
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"

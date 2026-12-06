@@ -184,6 +184,19 @@ func (s *Store) List() ([]ProjectMemory, error) {
 	return out, nil
 }
 
+func isHexKey16(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // Clear removes a specific key/projectID or all memory files when target is "all" or "".
 func (s *Store) Clear(target string) (int, error) {
 	if s == nil {
@@ -208,18 +221,50 @@ func (s *Store) Clear(target string) (int, error) {
 		return removed, nil
 	}
 
-	cand := filepath.Join(s.Dir, target+".json")
-	if _, err := os.Stat(cand); err == nil {
-		if err := os.Remove(cand); err != nil {
-			return 0, err
-		}
-		return 1, nil
+	if target == "." || target == ".." || strings.ContainsAny(target, `/\`) || strings.Contains(target, "..") {
+		return 0, fmt.Errorf("invalid memory target %q: path traversal rejected", target)
 	}
-	byID := filepath.Join(s.Dir, ProjectKey(target)+".json")
-	if _, err := os.Stat(byID); err == nil {
-		if err := os.Remove(byID); err != nil {
+
+	absDir, err := filepath.Abs(s.Dir)
+	if err != nil {
+		return 0, err
+	}
+	removeConfined := func(key string) (bool, error) {
+		cand := filepath.Join(absDir, key+".json")
+		rel, err := filepath.Rel(absDir, cand)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || strings.Contains(rel, string(filepath.Separator)) {
+			return false, fmt.Errorf("path traversal rejected for %q", target)
+		}
+		info, err := os.Lstat(cand)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			return false, fmt.Errorf("invalid memory file %q", rel)
+		}
+		if err := os.Remove(cand); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	if isHexKey16(target) {
+		ok, err := removeConfined(target)
+		if err != nil {
 			return 0, err
 		}
+		if ok {
+			return 1, nil
+		}
+	}
+	ok, err := removeConfined(ProjectKey(target))
+	if err != nil {
+		return 0, err
+	}
+	if ok {
 		return 1, nil
 	}
 	return 0, fmt.Errorf("memory not found for %q", target)

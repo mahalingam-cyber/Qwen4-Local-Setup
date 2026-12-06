@@ -58,6 +58,7 @@ type Guard struct {
 	Archive           *archive.Store
 	Cloud             CloudConfig
 	CodeIndexMCPURL   string
+	LoopbackOnly      bool
 	mcpHubClient      *http.Client
 	mcpCacheMu        sync.Mutex
 	mcpCachedTools    []map[string]any
@@ -123,6 +124,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Archive:           archive.NewStore(""),
 		Cloud:             CloudConfigFromEnv(),
 		CodeIndexMCPURL:   codeIndexURL,
+		LoopbackOnly:      true,
 		mcpHubClient:      mcpHubClient,
 		keepaliveInterval: 10 * time.Second,
 		loopHistory:       make(map[string][]string),
@@ -154,8 +156,98 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 	return g, nil
 }
 
+// IsLoopbackHost returns true when host (with optional :port) resolves to 127.0.0.1, localhost, or ::1.
+func IsLoopbackHost(host string) bool {
+	h := extractHostname(host)
+	switch strings.ToLower(h) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractHostname(hostPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return ""
+	}
+	if strings.HasPrefix(h, "[") {
+		if parsed, _, err := net.SplitHostPort(h); err == nil {
+			return parsed
+		}
+		if strings.HasSuffix(h, "]") {
+			return h[1 : len(h)-1]
+		}
+		return ""
+	}
+	if strings.Count(h, ":") == 1 {
+		if parsed, _, err := net.SplitHostPort(h); err == nil {
+			return parsed
+		}
+	}
+	return h
+}
+
+func extractHostPort(hostPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return ""
+	}
+	if strings.HasPrefix(h, "[") || strings.Count(h, ":") == 1 {
+		if _, port, err := net.SplitHostPort(h); err == nil {
+			return port
+		}
+	}
+	return ""
+}
+
+func isAllowedLocalOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" {
+		return false
+	}
+	origPort := u.Port()
+	if origPort == "" {
+		return false
+	}
+	if reqPort := extractHostPort(reqHost); reqPort != "" && origPort != reqPort {
+		return false
+	}
+	return true
+}
+
+func requiresJSONContentType(path string) bool {
+	switch path {
+	case "/api/guard/config", "/api/guard/test-ping", "/mcp", "/v1/chat/completions":
+		return true
+	default:
+		return false
+	}
+}
+
 // ServeHTTP handles incoming HTTP requests, serving /api/guard/* locally and applying guard rules on POST /v1/chat/completions.
 func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.LoopbackOnly && !IsLoopbackHost(r.Host) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !isAllowedLocalOrigin(origin, r.Host) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodPost && requiresJSONContentType(r.URL.Path) {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+	}
+
 	switch {
 	case r.URL.Path == "/dashboard" || strings.HasPrefix(r.URL.Path, "/dashboard/"):
 		g.handleDashboard(w, r)
@@ -701,10 +793,21 @@ func buildDeterministicSeed(dropped []Message, sessionID string, refs []string) 
 		case "user":
 			clean := strings.TrimSpace(scanText)
 			if clean != "" {
-				if firstUser == "" {
-					firstUser = clipLine(clean, 380)
+				if strings.HasPrefix(clean, "[Context Compacted Summary]") {
+					for _, line := range strings.Split(scanText, "\n") {
+						trimmed := strings.TrimSpace(line)
+						if strings.HasPrefix(trimmed, "- Goal:") && firstUser == "" {
+							if g := strings.TrimSpace(strings.TrimPrefix(trimmed, "- Goal:")); g != "" {
+								firstUser = clipLine(g, 380)
+							}
+						}
+					}
+				} else {
+					if firstUser == "" {
+						firstUser = clipLine(clean, 380)
+					}
+					latestUser = clipLine(clean, 380)
 				}
-				latestUser = clipLine(clean, 380)
 			}
 			for _, line := range strings.Split(scanText, "\n") {
 				trimmed := strings.TrimSpace(line)
@@ -836,8 +939,6 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 	if rawMsgs, ok := body["messages"].([]any); ok {
 		messages = rawMsgs
 		sessionID := deriveSessionID(headers, messages)
-		messages, loopBroken = g.checkAndBreakLoop(messages)
-		body["messages"] = messages
 
 		var sysPrefix []any
 		idx := 0
@@ -892,6 +993,11 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 				g.deleteEpoch(sessionID)
 			}
 		}
+
+		// Run 3-strike loop detection after epoch splicing so compacted history does not trigger false streaks.
+		messages, loopBroken = g.checkAndBreakLoop(messages)
+		body["messages"] = messages
+		nonSysCount = len(messages) - idx
 
 		est = EstimateTokens(messages, tools)
 

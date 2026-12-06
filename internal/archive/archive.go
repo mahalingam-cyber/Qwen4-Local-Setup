@@ -170,11 +170,13 @@ func (s *Store) evictToFitLocked(needed int64) {
 		switch node.kind {
 		case cacheKindTool:
 			s.hotOrder.Remove(front)
+			delete(s.seenRefs, node.tool)
 			if entry, ok := s.hotTools[node.tool]; ok {
 				delete(s.hotTools, node.tool)
 				s.removeRefIndexLocked(entry)
 				s.hotBytes -= entry.size
 				s.sessComplete[node.tool.sessionID] = false
+				s.clearSessionTurnsLocked(node.tool.sessionID)
 			}
 		case cacheKindTurnBatch:
 			s.clearSessionTurnsLocked(node.sessionID)
@@ -221,6 +223,7 @@ func (s *Store) putHotToolLocked(sessionID, id, content string, tsNano int64) {
 	sz := int64(len(content))
 	if sz > maxHotCacheBytes {
 		s.sessComplete[sessionID] = false
+		s.clearSessionTurnsLocked(sessionID)
 		return
 	}
 	s.evictToFitLocked(sz)
@@ -365,17 +368,12 @@ func (s *Store) SaveToolOutput(sessionID, content string) (string, int, error) {
 	id := hex.EncodeToString(sum[:])[:12]
 	key := toolKey{sessionID: sessionID, ref: id}
 
-	// Zero-I/O fast path if already saved in this process.
+	// Zero-I/O fast path if already saved and present in hot cache.
 	s.cacheMu.RLock()
 	_, seen := s.seenRefs[key]
 	_, inHot := s.hotTools[key]
 	s.cacheMu.RUnlock()
-	if seen {
-		if !inHot {
-			s.cacheMu.Lock()
-			s.putHotToolLocked(sessionID, id, content, time.Now().UnixNano())
-			s.cacheMu.Unlock()
-		}
+	if seen && inHot {
 		return id, len(content), nil
 	}
 
@@ -873,12 +871,15 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 16*1024), 4*1024*1024)
+		reader := bufio.NewReaderSize(f, 64*1024)
 		lineNo := 0
-		for sc.Scan() {
+		for {
+			rawLine, readErr := reader.ReadBytes('\n')
+			if len(rawLine) == 0 && readErr != nil {
+				break
+			}
 			lineNo++
-			line := sc.Text()
+			line := strings.TrimRight(string(rawLine), "\r\n")
 			low := strings.ToLower(line)
 			matched := 0
 			for _, t := range terms {
@@ -887,6 +888,9 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 				}
 			}
 			if matched == 0 {
+				if readErr != nil {
+					break
+				}
 				continue
 			}
 			exact := strings.Contains(low, qLower)
@@ -928,6 +932,9 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 				lineNo:       lineNo,
 				formatted:    formatted,
 			})
+			if readErr != nil {
+				break
+			}
 		}
 		_ = f.Close()
 	}
