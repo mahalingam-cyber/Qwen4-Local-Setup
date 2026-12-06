@@ -293,6 +293,7 @@ func cmdRun(cfg config.Config) error {
 		stopLlama()
 		return err
 	}
+	g.CodeIndexMCPURL = cfg.CodeIndexMCPURL
 	defer g.Close()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)

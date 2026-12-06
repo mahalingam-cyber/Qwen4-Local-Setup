@@ -250,9 +250,29 @@ func (s *Store) Recall(ref, query, sessionID string, maxChars int) (string, erro
 	}
 
 	if query != "" {
+		type searchHit struct {
+			matchedTerms int
+			exactPhrase  bool
+			tsUnixNano   int64
+			lineNo       int
+			formatted    string
+		}
+
 		qLower := strings.ToLower(query)
-		var b strings.Builder
-		matches := 0
+		rawTerms := strings.Fields(qLower)
+		termSeen := make(map[string]struct{}, len(rawTerms))
+		terms := make([]string, 0, len(rawTerms))
+		for _, t := range rawTerms {
+			if _, ok := termSeen[t]; !ok {
+				termSeen[t] = struct{}{}
+				terms = append(terms, t)
+			}
+		}
+		if len(terms) == 0 {
+			return "No matching archived entries found.", nil
+		}
+
+		var hits []searchHit
 		for _, sess := range sessions {
 			_, sessDir, err := s.sessionDir(sess, false)
 			if err != nil {
@@ -275,6 +295,10 @@ func (s *Store) Recall(ref, query, sessionID string, maxChars int) (string, erro
 				if err != nil {
 					continue
 				}
+				var fileTimeNano int64
+				if info, err := e.Info(); err == nil {
+					fileTimeNano = info.ModTime().UnixNano()
+				}
 				f, err := os.Open(target)
 				if err != nil {
 					continue
@@ -285,26 +309,85 @@ func (s *Store) Recall(ref, query, sessionID string, maxChars int) (string, erro
 				for sc.Scan() {
 					lineNo++
 					line := sc.Text()
-					if !strings.Contains(strings.ToLower(line), qLower) {
+					low := strings.ToLower(line)
+					matched := 0
+					for _, t := range terms {
+						if strings.Contains(low, t) {
+							matched++
+						}
+					}
+					if matched == 0 {
 						continue
 					}
-					matches++
-					entry := fmt.Sprintf("[%s/%s:L%d] %s\n", sess, name, lineNo, line)
-					if b.Len()+len(entry) > maxChars {
-						rem := maxChars - b.Len()
-						if rem > 32 {
-							b.WriteString(truncateUTF8(entry, rem, "\n[...truncated]"))
+					exact := strings.Contains(low, qLower)
+					tsNano := fileTimeNano
+
+					var formatted string
+					if name == "archive.jsonl" {
+						role := "unknown"
+						snippet := line
+						var rec struct {
+							TS   string         `json:"ts"`
+							Turn map[string]any `json:"turn"`
 						}
-						_ = f.Close()
-						return b.String(), nil
+						if json.Unmarshal([]byte(line), &rec) == nil {
+							if parsedTS, err := time.Parse(time.RFC3339Nano, rec.TS); err == nil {
+								tsNano = parsedTS.UnixNano()
+							}
+							if r, ok := rec.Turn["role"].(string); ok && r != "" {
+								role = r
+							}
+							if c, ok := rec.Turn["content"].(string); ok && c != "" {
+								snippet = extractBestSnippet(c, terms, 600)
+							} else if rawTurn, err := json.Marshal(rec.Turn); err == nil {
+								snippet = extractBestSnippet(string(rawTurn), terms, 600)
+							}
+						}
+						formatted = fmt.Sprintf("[score=%d session=%s turn=%d role=%s file=archive.jsonl:L%d] %s\n",
+							matched, sess, lineNo, role, lineNo, snippet)
+					} else {
+						refID := strings.TrimSuffix(strings.TrimPrefix(name, "tool_"), ".txt")
+						formatted = fmt.Sprintf("[score=%d session=%s ref=%s file=%s:L%d] %s\n",
+							matched, sess, refID, name, lineNo, truncateUTF8(line, 600, "..."))
 					}
-					b.WriteString(entry)
+
+					hits = append(hits, searchHit{
+						matchedTerms: matched,
+						exactPhrase:  exact,
+						tsUnixNano:   tsNano,
+						lineNo:       lineNo,
+						formatted:    formatted,
+					})
 				}
 				_ = f.Close()
 			}
 		}
-		if matches == 0 {
+		if len(hits) == 0 {
 			return "No matching archived entries found.", nil
+		}
+		sort.Slice(hits, func(i, j int) bool {
+			if hits[i].matchedTerms != hits[j].matchedTerms {
+				return hits[i].matchedTerms > hits[j].matchedTerms
+			}
+			if hits[i].exactPhrase != hits[j].exactPhrase {
+				return hits[i].exactPhrase
+			}
+			if hits[i].tsUnixNano != hits[j].tsUnixNano {
+				return hits[i].tsUnixNano > hits[j].tsUnixNano
+			}
+			return hits[i].lineNo > hits[j].lineNo
+		})
+
+		var b strings.Builder
+		for _, h := range hits {
+			if b.Len()+len(h.formatted) > maxChars {
+				rem := maxChars - b.Len()
+				if rem > 32 {
+					b.WriteString(truncateUTF8(h.formatted, rem, "\n[...truncated]"))
+				}
+				break
+			}
+			b.WriteString(h.formatted)
 		}
 		return b.String(), nil
 	}
@@ -394,4 +477,42 @@ func truncateUTF8(s string, maxBytes int, suffix string) string {
 		limit--
 	}
 	return s[:limit] + suffix
+}
+
+func extractBestSnippet(text string, terms []string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	low := strings.ToLower(text)
+	bestIdx := -1
+	for _, t := range terms {
+		if idx := strings.Index(low, t); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+		}
+	}
+	if bestIdx < 0 {
+		return truncateUTF8(text, maxBytes, "...")
+	}
+	start := bestIdx - maxBytes/3
+	if start < 0 {
+		start = 0
+	}
+	for start > 0 && start < len(text) && (text[start]&0xC0) == 0x80 {
+		start++
+	}
+	end := start + maxBytes
+	if end > len(text) {
+		end = len(text)
+	}
+	for end > start && end < len(text) && (text[end]&0xC0) == 0x80 {
+		end--
+	}
+	snip := text[start:end]
+	if start > 0 {
+		snip = "..." + snip
+	}
+	if end < len(text) {
+		snip += "..."
+	}
+	return snip
 }

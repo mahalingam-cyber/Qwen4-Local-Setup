@@ -162,7 +162,7 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 	gs := httptest.NewServer(g)
 	defer gs.Close()
 
-	// Historical tool offload (>4000 chars) + tool-turn sampling
+	// 1. Below CompactAt (< 42K): strictly append-only (historical tool output stays 100% unmutated for KV cache)
 	toolPayload := "UNIQUE_TOOL_MARKER\n" + strings.Repeat("A", 5000)
 	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":       "Qwen 4 - 35B",
@@ -179,18 +179,48 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 	}
 	msgs := m.captured[0]["messages"].([]any)
 	oldTool := msgs[1].(map[string]any)["content"].(string)
-	if !strings.Contains(oldTool, "[Archived verbatim to disk: ref=") || len(oldTool) >= 500 {
-		t.Fatalf("tool output not offloaded properly: %q", oldTool)
-	}
-	recalled, err := g.Archive.Recall("", "UNIQUE_TOOL_MARKER", "", 12000)
-	if err != nil || !strings.Contains(recalled, "UNIQUE_TOOL_MARKER") {
-		t.Fatalf("expected verbatim tool output in archive, got %q err=%v", recalled, err)
+	if oldTool != toolPayload {
+		t.Fatalf("expected append-only unmutated tool output below CompactAt, got len=%d", len(oldTool))
 	}
 	if m.captured[0]["temperature"] != 0.2 || m.captured[0]["min_p"] != 0.05 {
 		t.Fatalf("expected tool sampling (0.2, 0.05), got (%v, %v)", m.captured[0]["temperature"], m.captured[0]["min_p"])
 	}
 
-	// Auto-compaction > 42K (streaming emits : compacting and archives middle turns verbatim)
+	// 2. >= CompactAt with oversized tool output: Stage A observation masking drops below CompactAt (no Stage B compaction)
+	m.captured = nil
+	bigToolPayload := "STAGE_A_TOOL_MARKER\n" + strings.Repeat("T", 170000)
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model": "Qwen 4 - 35B",
+		"messages": []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": "run"},
+			{"role": "tool", "content": bigToolPayload},
+			{"role": "assistant", "content": "next"},
+			{"role": "user", "content": "check"},
+			{"role": "assistant", "content": "checking"},
+			{"role": "user", "content": "done?"},
+		},
+	})
+	if st != 200 || len(m.captured) != 1 {
+		t.Fatalf("expected Stage A only (1 call), got status=%d count=%d", st, len(m.captured))
+	}
+	stageAMsgs := m.captured[0]["messages"].([]any)
+	if len(stageAMsgs) != 7 {
+		t.Fatalf("expected all 7 turns retained after Stage A masking, got %d", len(stageAMsgs))
+	}
+	maskedTool := stageAMsgs[2].(map[string]any)["content"].(string)
+	if !strings.Contains(maskedTool, "[Archived verbatim to disk: ref=") || len(maskedTool) >= 500 {
+		t.Fatalf("tool output not masked in Stage A: %q", maskedTool)
+	}
+	recalled, err := g.Archive.Recall("", "STAGE_A_TOOL_MARKER", "", 12000)
+	if err != nil || !strings.Contains(recalled, "STAGE_A_TOOL_MARKER") {
+		t.Fatalf("expected verbatim tool output in archive, got %q err=%v", recalled, err)
+	}
+	if snap := g.Stats.Snapshot(); snap.Compactions != 0 || snap.ToolTrims != 1 {
+		t.Fatalf("expected Compactions=0 and ToolTrims=1 after Stage A only, got %+v", snap)
+	}
+
+	// 3. Stage B: >= 42K even after Stage A -> deterministic compaction + : compacting SSE keepalive
 	m.captured = nil
 	bigMsgs := []map[string]any{{"role": "system", "content": "sys"}}
 	for i := 0; i < 6; i++ {
@@ -205,13 +235,13 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 		"stream":   true,
 		"messages": bigMsgs,
 	})
-	if st != 200 || len(m.captured) != 2 {
-		t.Fatalf("expected compaction + main call (2), got status=%d count=%d", st, len(m.captured))
+	if st != 200 || len(m.captured) != 1 {
+		t.Fatalf("expected zero-LLM compaction + single main call (1), got status=%d count=%d", st, len(m.captured))
 	}
 	if !strings.Contains(string(rawStream), ": compacting") {
 		t.Fatalf("expected : compacting SSE keepalive during streaming compaction, got %q", string(rawStream))
 	}
-	compMsg := m.captured[1]["messages"].([]any)[1].(map[string]any)["content"].(string)
+	compMsg := m.captured[0]["messages"].([]any)[1].(map[string]any)["content"].(string)
 	if !strings.Contains(compMsg, "[Context Compacted Summary]") || !strings.Contains(compMsg, "Binding-State Seed") {
 		t.Fatalf("expected compacted Binding-State Seed summary, got %q", compMsg)
 	}
@@ -471,5 +501,83 @@ func TestGuard_DisconnectAbortsPendingPP(t *testing.T) {
 	case <-aborted:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("upstream did not abort when client disconnected during PP")
+	}
+}
+
+func TestGuard_ZeroLLMInstantCompaction35K(t *testing.T) {
+	m, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Archive = archive.NewStore(t.TempDir())
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	sysPrompt := "SYSTEM_KV_PREFIX_MUST_STAY_UNTOUCHED"
+	msgs := []map[string]any{
+		{"role": "system", "content": sysPrompt},
+		{"role": "user", "content": "Goal: fix internal/guard/guard.go compaction.\nMust always set NO_PROXY=127.0.0.1 and never mutate messages[0]."},
+		{"role": "assistant", "content": "Checking internal/archive/archive.go now."},
+		{"role": "tool", "content": "VERBATIM_ARCHIVE_MARKER_999\n" + strings.Repeat("X", 25000)},
+		{"role": "user", "content": "Also inspect cmd/qwen4ctl/main.go and keep tests passing. " + strings.Repeat("P", 130000)},
+		{"role": "assistant", "content": "tail-1"},
+		{"role": "user", "content": "tail-2"},
+		{"role": "assistant", "content": "tail-3"},
+		{"role": "user", "content": "tail-4"},
+	}
+
+	t0 := time.Now()
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": msgs,
+	})
+	elapsed := time.Since(t0)
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	if len(m.captured) != 1 {
+		t.Fatalf("expected 0 upstream LLM summarization calls (total 1 call), got %d", len(m.captured))
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("expected instant compaction (<50ms; <200ms with HTTP overhead), took %v", elapsed)
+	}
+
+	outMsgs := m.captured[0]["messages"].([]any)
+	if outMsgs[0].(map[string]any)["content"].(string) != sysPrompt {
+		t.Fatalf("messages[0] system prompt was mutated!")
+	}
+	seed := outMsgs[1].(map[string]any)["content"].(string)
+	if len(seed) > maxDeterministicSeed {
+		t.Fatalf("seed exceeded %d chars: %d", maxDeterministicSeed, len(seed))
+	}
+	for _, want := range []string{
+		"internal/guard/guard.go",
+		"internal/archive/archive.go",
+		"NO_PROXY=127.0.0.1",
+		"never mutate messages[0]",
+		"recall_archive",
+	} {
+		if !strings.Contains(seed, want) {
+			t.Fatalf("seed missing %q:\n%s", want, seed)
+		}
+	}
+
+	snap := g.Stats.Snapshot()
+	if snap.Compactions != 1 || len(snap.Events) == 0 || !strings.Contains(snap.Events[len(snap.Events)-1].Detail, "compact_ms=") {
+		t.Fatalf("expected compaction event with compact_ms, got snap=%+v", snap)
+	}
+
+	// Verify dropped turns and tool outputs are 100% lossless in archive
+	recalledTurn, err := g.Archive.Recall("", "cmd/qwen4ctl/main.go", "", 12000)
+	if err != nil || !strings.Contains(recalledTurn, "cmd/qwen4ctl/main.go") {
+		t.Fatalf("dropped turn not found in archive: %q err=%v", recalledTurn, err)
+	}
+	recalledTool, err := g.Archive.Recall("", "VERBATIM_ARCHIVE_MARKER_999", "", 12000)
+	if err != nil || !strings.Contains(recalledTool, "VERBATIM_ARCHIVE_MARKER_999") {
+		t.Fatalf("tool output not found in archive: %q err=%v", recalledTool, err)
 	}
 }

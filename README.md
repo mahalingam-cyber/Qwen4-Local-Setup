@@ -2,9 +2,9 @@
 
 # Qwen4-Local-Setup
 
-**v4.0 (Pure Go): `qwen4ctl` Single-Binary Launcher, 100K Context, Lossless 30K Disk-Offload Compaction, `recall_archive` MCP, Self-Healing Guard Proxy & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
+**v4.1 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 100K Context, Append-Only KV-Cache + Instant Epoch Masking (`< 20 ms`), 1-URL Unified MCP Hub (`:4026/mcp`), Self-Healing Guard Proxy & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
 
-[![v4.0 Pure Go](https://img.shields.io/badge/v4.0-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
+[![v4.1 Pure Go](https://img.shields.io/badge/v4.1-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
 [![Decode: 37.8–39.5 tok/s](https://img.shields.io/badge/Decode-37.8--39.5%20tok%2Fs-brightgreen.svg)](#verified-benchmarks)
 [![Context: 100K](https://img.shields.io/badge/Context-100K-blue.svg)](#verified-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -14,13 +14,15 @@
 
 ---
 
-## Key Highlights (v4.0 Pure Go)
+## Key Highlights (v4.1 Pure Go)
 
 - **100% Pure Go Single Binary (`qwen4ctl`):** Built exclusively with the Go 1.22+ standard library (`go.mod` has zero external dependencies). The dashboard is embedded via `//go:embed`, so `go build` needs **no Node.js**.
 - **35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`37.8–39.5 tok/s`** decode (median `38.49`, peak `39.48`) using NVMe SSD lazy Engram (`mmap`) + dynamic VRAM MoE caching.
 - **100K Context:** `CTX=100000` default with `q8_0`/`q4_0` KV cache and unified KV.
-- **Lossless 30K Disk-Offload Compaction:** At `COMPACT_AT=30000` tokens the guard replaces older turns with a `[Context Compacted Summary] (Binding-State Seed)` and writes every verbatim turn/tool output to `~/.cache/qwen4-archive/<session>/`. Nothing is lost — the agent recovers exact lines on demand.
-- **`recall_archive` MCP Tool:** `POST http://127.0.0.1:4026/mcp` exposes both `get_runtime_health` (VRAM, RAM, Swap, active model, `tok/s`, context depth, guard stats) and `recall_archive` (`query` / `ref` / `session_id` / `max_chars`) to retrieve archived verbatim output.
+- **Append-Only KV Preservation + Instant Two-Stage Epoch Masking (`< 20 ms`):** Below `COMPACT_AT=30000`, historical `role:"tool"` messages and `messages[0]` are **never mutated**, keeping `llama-server`'s KV prefix cache warm across normal turns (and Turn-1 restored project memory is appended to the end of the Turn-1 user message). At `>= 30000` tokens:
+  - **Stage A (Observation Masking):** Offloads old `role:"tool"` outputs (`> 4,000` chars, `> 2` messages old) verbatim to `~/.cache/qwen4-archive/<session_id>/tool_<id>.txt` and masks inline payloads to compact `recall_archive` pointer stubs while preserving the full reasoning/action chain.
+  - **Stage B (Zero-LLM Binding-State Seed):** Only if still `>= 30000` after Stage A, appends dropped middle turns verbatim to `archive.jsonl` and extracts a deterministic Binding-State Seed (`< 3,500` chars, **0 LLM calls**, `< 20 ms`), leaving `messages[0]` and the last 4 turns untouched.
+- **1-URL Unified MCP Hub (`POST http://127.0.0.1:4026/mcp`):** Exposes `get_runtime_health` and ranked `recall_archive` locally, and transparently discovers/proxies `repo_map`, `search_symbols`, and `get_slice` from `QWEN4_CODE_INDEX_MCP` (default `http://127.0.0.1:4028/mcp`, 60s tool-list cache, graceful fallback to the 2 local tools if `:4028` is down).
 - **0-VRAM Vision:** Offloads `mmproj-BF16.gguf` (903 MB) to system RAM via `--no-mmproj-offload`, adding **0 MiB** of VRAM overhead.
 - **React/Tailwind Live Dashboard (`http://127.0.0.1:4026/dashboard`):** TypeScript + React + Tailwind UI embedded in the binary, polling `GET /api/guard/status` (SSE-backed) with rolling sparklines, runtime `guard_enabled` / `compact_at` controls (`POST /api/guard/config`), 1-click router model switching, project-memory viewer, log tail, streaming prompt playground, and 10 color themes.
 - **Self-Healing Tool-Call Validator:** Inspects non-streaming `tool_calls[].function.arguments` with `json.Valid` and automatically retries malformed tool-call JSON once at `temperature=0.1`, with zero buffering delay on SSE streams.
@@ -39,9 +41,9 @@ flowchart LR
 
     subgraph G["qwen4ctl (:4026 — Pure Go Guard Proxy, stdlib only)"]
         G1["Sanitizer + Self-Healing Tool Validator<br/>(reasoning_effort, max_tokens, JSON retry)"]
-        G2["30K Lossless Disk-Offload Compaction<br/>(verbatim turns -> ~/.cache/qwen4-archive/&lt;session&gt;/)<br/>(& >12K Tool-Output Trimming)"]
+        G2["Append-Only 0->30K + Two-Stage Epoch<br/>(Stage A: tool offload -> ~/.cache/qwen4-archive/<br/>Stage B: <20ms deterministic seed)"]
         G3["Depth Thinking Budget (8196 -> 4096 -> 2048)<br/>+ 3-Strike Loop Breaker"]
-        G4["Embedded Dashboard (/dashboard)<br/>Status (/api/guard/status) + MCP (/mcp)<br/>get_runtime_health + recall_archive"]
+        G4["Embedded Dashboard (/dashboard)<br/>1-URL Unified MCP Hub (/mcp)<br/>(health, recall_archive, code-index proxy)"]
     end
 
     G -->|"http://127.0.0.1:4027/v1<br/>SSE FlushInterval=-1 + Context Cancel"| R
@@ -101,7 +103,7 @@ All Go packages (`internal/archive`, `internal/hardware`, `internal/preset`, `in
 4. **Physical Core Pinning (`CPU_MASK=auto` via `lscpu -e=CPU,CORE`)** — Eliminates SMT contention during CPU MoE and AVX-512 matmuls.
 5. **3-Bit Code Reliability (`DRY=0`, `min_p=0.05`, `temp=0.2` on tool turns + Self-Healing Validator)** — Prevents `'0'`/`.`/``;`` token drops and retries malformed tool-call JSON once at `temp=0.1`.
 6. **0-VRAM Vision (`--no-mmproj-offload`)** — Loads `mmproj-BF16.gguf` into system RAM instead of VRAM.
-7. **Lossless Compaction + MCP Telemetry** — `COMPACT_AT=30000` writes verbatim turns to `~/.cache/qwen4-archive/<session>/`, exposes `get_runtime_health` and `recall_archive` at `POST /mcp`, and preserves project context across sessions.
+7. **Append-Only KV-Cache + Unified MCP Hub** — `< 30K` stays strictly append-only (`messages[0]` and historical tool outputs untouched); `>= 30K` runs Stage A observation masking then `< 20 ms` zero-LLM Binding-State Seed compaction (`~/.cache/qwen4-archive/<session>/`), and `POST /mcp` serves all 5 tools (`get_runtime_health`, `recall_archive`, `repo_map`, `search_symbols`, `get_slice`) from one URL.
 
 ---
 
@@ -164,12 +166,13 @@ make build
 - `GET http://127.0.0.1:4026/dashboard` — Embedded React/Tailwind Live Control Dashboard
 - `GET http://127.0.0.1:4026/api/guard/status` — Live JSON telemetry (Guard stats incl. `ctx`, GPU, RAM/Swap, tok/s)
 - `POST http://127.0.0.1:4026/api/guard/config` — Runtime update of `guard_enabled` (`bool`) and `compact_at` (`16000..60000`)
-- `POST http://127.0.0.1:4026/mcp` — MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call` → `get_runtime_health`, `recall_archive`)
+- `POST http://127.0.0.1:4026/mcp` — Unified MCP Hub JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call` → `get_runtime_health`, `recall_archive`, plus proxied `repo_map`, `search_symbols`, `get_slice` from `QWEN4_CODE_INDEX_MCP`)
 
-**v4.0 Env Vars:**
+**v4.1 Env Vars:**
 - `CTX` (default `100000`) — context window
-- `COMPACT_AT` / `GUARD_COMPACT_AT` (default `30000`) — lossless compaction threshold
+- `COMPACT_AT` / `GUARD_COMPACT_AT` (default `30000`) — Stage A/B epoch compaction threshold
 - `QWEN4_ARCHIVE_DIR` (default `~/.cache/qwen4-archive`) — verbatim archive root
+- `QWEN4_CODE_INDEX_MCP` (default `http://127.0.0.1:4028/mcp`) — upstream code-index-mcp URL for the Unified MCP Hub
 - `MOE_CACHE_MIB` (default `3450`), `MOE_CACHE_CPU_SHARE` (default `0.98`)
 - `GUARD_SELF_HEAL=1` (default `1`) — Retry once at `temp=0.1` on invalid tool-call JSON
 - `PROJECT_MEMORY=1` (default `1`) — Persist/restore compacted summaries per workspace
@@ -186,7 +189,7 @@ Point any OpenAI-compatible coding agent to the local guard proxy:
 - **Base URL:** `http://127.0.0.1:4026/v1`
 - **Model ID:** `Qwen 4 - 35B`
 - **API Key:** `sk-local` (any non-empty string unless `QWEN4_API_KEY` is set)
-- **MCP Telemetry URL (optional):** `http://127.0.0.1:4026/mcp` (`get_runtime_health`, `recall_archive`)
+- **Unified MCP Hub URL:** `http://127.0.0.1:4026/mcp` (`get_runtime_health`, `recall_archive`, `repo_map`, `search_symbols`, `get_slice`)
 
 > [!WARNING]
 > If your environment sets `HTTP_PROXY` / `HTTPS_PROXY`, bypass it for localhost so agent requests don't route through an external proxy:

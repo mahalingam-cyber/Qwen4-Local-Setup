@@ -1,9 +1,14 @@
 package guard
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 )
 
 type rpcRequest struct {
@@ -23,6 +28,129 @@ type rpcResponse struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+const (
+	codeIndexListTimeout = 500 * time.Millisecond
+	codeIndexCallTimeout = 10 * time.Second
+	codeIndexCacheTTL    = 60 * time.Second
+)
+
+func isCodeIndexTool(name string) bool {
+	switch name {
+	case "repo_map", "search_symbols", "get_slice":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Guard) getMCPHubClient() *http.Client {
+	if g.mcpHubClient != nil {
+		return g.mcpHubClient
+	}
+	return &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   codeIndexCallTimeout,
+	}
+}
+
+func (g *Guard) fetchCodeIndexTools(ctx context.Context) []map[string]any {
+	target := strings.TrimSpace(g.CodeIndexMCPURL)
+	if target == "" {
+		return nil
+	}
+
+	g.mcpCacheMu.Lock()
+	if time.Now().Before(g.mcpCacheExpiry) && len(g.mcpCachedTools) > 0 {
+		cached := make([]map[string]any, len(g.mcpCachedTools))
+		copy(cached, g.mcpCachedTools)
+		g.mcpCacheMu.Unlock()
+		return cached
+	}
+	g.mcpCacheMu.Unlock()
+
+	tctx, cancel := context.WithTimeout(ctx, codeIndexListTimeout)
+	defer cancel()
+
+	reqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	req, err := http.NewRequestWithContext(tctx, http.MethodPost, target, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := g.getMCPHubClient().Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var rpcResp struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&rpcResp); err != nil {
+		return nil
+	}
+	if len(rpcResp.Result.Tools) == 0 {
+		return nil
+	}
+
+	g.mcpCacheMu.Lock()
+	g.mcpCachedTools = make([]map[string]any, len(rpcResp.Result.Tools))
+	copy(g.mcpCachedTools, rpcResp.Result.Tools)
+	g.mcpCacheExpiry = time.Now().Add(codeIndexCacheTTL)
+	g.mcpCacheMu.Unlock()
+
+	return rpcResp.Result.Tools
+}
+
+func (g *Guard) forwardCodeIndexCall(ctx context.Context, req rpcRequest) ([]byte, error) {
+	target := strings.TrimSpace(g.CodeIndexMCPURL)
+	if target == "" {
+		return nil, fmt.Errorf("code-index-mcp URL not configured")
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, codeIndexCallTimeout)
+	defer cancel()
+
+	payload, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Method:  "tools/call",
+		Params:  req.Params,
+	})
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(tctx, http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := g.getMCPHubClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("code-index-mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("invalid JSON response from code-index-mcp")
+	}
+	return body, nil
 }
 
 func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
@@ -51,35 +179,39 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "4.0.0",
+				"version": "4.1.0",
 			},
 		}, nil)
 	case "tools/list":
-		writeRPC(w, req.ID, map[string]any{
-			"tools": []map[string]any{
-				{
-					"name":        "get_runtime_health",
-					"description": "Returns current VRAM, RAM, Swap, active model, tok/s, context depth, and guard stats.",
-					"inputSchema": map[string]any{
-						"type":       "object",
-						"properties": map[string]any{},
-					},
+		tools := []map[string]any{
+			{
+				"name":        "get_runtime_health",
+				"description": "Returns current VRAM, RAM, Swap, active model, tok/s, context depth, and guard stats.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
 				},
-				{
-					"name":        "recall_archive",
-					"description": "Retrieve verbatim archived tool outputs or compacted conversation turns from ~/.cache/qwen4-archive.",
-					"inputSchema": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"query":      map[string]any{"type": "string", "description": "Keyword or phrase to search across archived tool outputs and compacted turns."},
-							"ref":        map[string]any{"type": "string", "description": "Exact tool archive reference ID from an [Archived verbatim to disk: ref=...] stub."},
-							"session_id": map[string]any{"type": "string", "description": "Optional session_id to scope the lookup."},
-							"max_chars":  map[string]any{"type": "integer", "description": "Maximum characters to return (default and max 12000)."},
-						},
+			},
+			{
+				"name":        "recall_archive",
+				"description": "Retrieve verbatim archived tool outputs or compacted conversation turns from ~/.cache/qwen4-archive.",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query":      map[string]any{"type": "string", "description": "Keyword or phrase to search across archived tool outputs and compacted turns."},
+						"ref":        map[string]any{"type": "string", "description": "Exact tool archive reference ID from an [Archived verbatim to disk: ref=...] stub."},
+						"session_id": map[string]any{"type": "string", "description": "Optional session_id to scope the lookup."},
+						"max_chars":  map[string]any{"type": "integer", "description": "Maximum characters to return (default and max 12000)."},
 					},
 				},
 			},
-		}, nil)
+		}
+		for _, rt := range g.fetchCodeIndexTools(r.Context()) {
+			if name, _ := rt["name"].(string); name != "" && name != "get_runtime_health" && name != "recall_archive" {
+				tools = append(tools, rt)
+			}
+		}
+		writeRPC(w, req.ID, map[string]any{"tools": tools}, nil)
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -128,6 +260,19 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 				"isError": false,
 			}, nil)
 		default:
+			if isCodeIndexTool(p.Name) {
+				rawResp, err := g.forwardCodeIndexCall(r.Context(), req)
+				if err != nil {
+					writeRPC(w, req.ID, map[string]any{
+						"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("code-index-mcp error: %v", err)}},
+						"isError": true,
+					}, nil)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(rawResp)
+				return
+			}
 			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool: " + p.Name})
 		}
 	default:

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +32,11 @@ const (
 	LoopReminder          = "Stop repeating the same failing tool call; inspect the error and try a different approach."
 	maxLoopHistoryEntries = 256
 	maxChatBodyBytes      = 64 << 20
+	maxDeterministicSeed  = 3500
 )
+
+// Message is an OpenAI chat message payload map.
+type Message = map[string]any
 
 // Guard tracks loop history, runtime stats, and proxies requests to llama-server.
 type Guard struct {
@@ -44,6 +50,11 @@ type Guard struct {
 	Memory            *memory.Store
 	Archive           *archive.Store
 	Cloud             CloudConfig
+	CodeIndexMCPURL   string
+	mcpHubClient      *http.Client
+	mcpCacheMu        sync.Mutex
+	mcpCachedTools    []map[string]any
+	mcpCacheExpiry    time.Time
 	keepaliveInterval time.Duration
 
 	loopMu      sync.Mutex
@@ -82,6 +93,14 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 	streamClient := &http.Client{
 		Transport: transport,
 	}
+	codeIndexURL := strings.TrimSpace(os.Getenv("QWEN4_CODE_INDEX_MCP"))
+	if codeIndexURL == "" {
+		codeIndexURL = "http://127.0.0.1:4028/mcp"
+	}
+	mcpHubClient := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+	}
 	g := &Guard{
 		UpstreamURL:       u,
 		CtxLimit:          ctxLimit,
@@ -92,6 +111,8 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Memory:            memory.NewStore(""),
 		Archive:           archive.NewStore(""),
 		Cloud:             CloudConfigFromEnv(),
+		CodeIndexMCPURL:   codeIndexURL,
+		mcpHubClient:      mcpHubClient,
 		keepaliveInterval: 10 * time.Second,
 		loopHistory:       make(map[string][]string),
 	}
@@ -251,11 +272,13 @@ func EstimateTokens(messages []any, tools any) int {
 // TrimToolOutputs offloads historical role=="tool" messages (excluding last 2 messages) > 4000 chars to disk
 // and replaces inline payloads with compact recall_archive pointer stubs.
 func TrimToolOutputs(messages []any) int {
-	return trimToolOutputsWithArchive(nil, "default", messages)
+	n, _ := trimToolOutputsWithArchive(nil, "default", messages)
+	return n
 }
 
-func trimToolOutputsWithArchive(st *archive.Store, sessionID string, messages []any) int {
+func trimToolOutputsWithArchive(st *archive.Store, sessionID string, messages []any) (int, []string) {
 	trimmed := 0
+	var refs []string
 	cutoff := len(messages) - 2
 	if cutoff < 0 {
 		cutoff = 0
@@ -268,7 +291,11 @@ func trimToolOutputsWithArchive(st *archive.Store, sessionID string, messages []
 		switch content := m["content"].(type) {
 		case string:
 			if len(content) > ToolTrimThreshold {
-				m["content"] = offloadOrTruncate(st, sessionID, content)
+				out, ref := offloadOrTruncate(st, sessionID, content)
+				m["content"] = out
+				if ref != "" {
+					refs = append(refs, ref)
+				}
 				trimmed++
 			}
 		case []any:
@@ -278,25 +305,29 @@ func trimToolOutputsWithArchive(st *archive.Store, sessionID string, messages []
 					continue
 				}
 				if txt, ok := part["text"].(string); ok && len(txt) > ToolTrimThreshold {
-					part["text"] = offloadOrTruncate(st, sessionID, txt)
+					out, ref := offloadOrTruncate(st, sessionID, txt)
+					part["text"] = out
+					if ref != "" {
+						refs = append(refs, ref)
+					}
 					trimmed++
 				}
 			}
 		}
 	}
-	return trimmed
+	return trimmed, refs
 }
 
-func offloadOrTruncate(st *archive.Store, sessionID, content string) string {
+func offloadOrTruncate(st *archive.Store, sessionID, content string) (string, string) {
 	if st != nil {
 		if ref, n, err := st.SaveToolOutput(sessionID, content); err == nil {
 			return fmt.Sprintf(
 				"[Archived verbatim to disk: ref=%s (%d chars) — call recall_archive(ref=%q) on qwen4-health MCP if exact lines are needed]",
 				ref, n, ref,
-			)
+			), ref
 		}
 	}
-	return content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:]
+	return content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:], ""
 }
 
 func deriveSessionID(headers http.Header, messages []any) string {
@@ -453,58 +484,248 @@ func (g *Guard) checkAndBreakLoop(messages []any) ([]any, bool) {
 	return messages, broken
 }
 
-func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, error) {
-	blobBytes, err := json.Marshal(middle)
-	if err != nil {
-		return "", err
+var (
+	seedFilePathRe = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(\[{:,=])((?:/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)|(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+(?:\.[A-Za-z0-9]+)?)|(?:[A-Za-z0-9_.-]+\.(?:go|rs|ts|tsx|js|jsx|py|yml|yaml|json|toml|md|sh|sql|css|html|ini|service|txt|jsonl)))`)
+	archiveRefRe   = regexp.MustCompile(`ref=([A-Za-z0-9._-]{4,64})`)
+)
+
+func extractMsgText(m Message) string {
+	switch c := m["content"].(type) {
+	case string:
+		return c
+	case []any:
+		var parts []string
+		for _, item := range c {
+			if p, ok := item.(map[string]any); ok {
+				if txt, ok := p["text"].(string); ok && txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
 	}
-	blob := string(blobBytes)
-	if len(blob) > 48000 {
-		blob = blob[:24000] + "\n[...]\n" + blob[len(blob)-24000:]
+	return ""
+}
+
+func isConstraintLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, kw := range []string{
+		"must", "never", "do not", "don't", "only", "always",
+		"required", "forbidden", "localhost", "127.0.0.1", "::1",
+		"no_proxy", "avoid", "decided", "decision", "constraint",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
 	}
-	reqPayload := map[string]any{
-		"model": "Qwen 4 - 35B",
-		"messages": []map[string]any{
-			{
-				"role":    "system",
-				"content": "Compress the earlier coding conversation into a structured Binding-State Seed with sections: Goal, Constraints, Key Decisions, Rejected Approaches, and File Paths. Preserve exact file paths, symbol names, errors, and test results. Do not invent facts.",
-			},
-			{"role": "user", "content": blob},
-		},
-		"chat_template_kwargs": map[string]any{"enable_thinking": false},
-		"temperature":          0.2,
-		"max_tokens":           1200,
-		"stream":               false,
+	return false
+}
+
+func isOutcomeLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, kw := range []string{
+		"fail", "error", "err:", "panic", "pass", "ok ", "exit ",
+		"status=", "status:", "warning", "denied", "rejected",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
 	}
-	rawReq, _ := json.Marshal(reqPayload)
-	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawReq))
-	if err != nil {
-		return "", err
+	return false
+}
+
+func clipLine(s string, maxLen int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if len(s) <= maxLen {
+		return s
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := g.Client.Do(req)
-	if err != nil {
-		return "", err
+	cut := maxLen - 3
+	if cut < 1 {
+		cut = maxLen
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
 	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	return s[:cut] + "..."
+}
+
+func addUnique(seen map[string]struct{}, list *[]string, item string, capN int) {
+	if item == "" || len(*list) >= capN {
+		return
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
+	if _, ok := seen[item]; ok {
+		return
 	}
-	if len(out.Choices) == 0 {
-		return "", nil
+	seen[item] = struct{}{}
+	*list = append(*list, item)
+}
+
+// buildDeterministicSeed extracts a compact, zero-LLM Binding-State Seed (<3500 chars)
+// from dropped conversation turns while preserving exact file paths, constraints, tool outcomes, and archive pointers.
+func buildDeterministicSeed(dropped []Message, sessionID string, refs []string) string {
+	if sessionID == "" {
+		sessionID = "default"
 	}
-	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+
+	var firstUser, latestUser string
+	seenPaths := make(map[string]struct{})
+	var paths []string
+	seenConstraints := make(map[string]struct{})
+	var constraints []string
+	seenTools := make(map[string]struct{})
+	var toolOutcomes []string
+	seenRefs := make(map[string]struct{})
+	var allRefs []string
+	for _, r := range refs {
+		addUnique(seenRefs, &allRefs, strings.TrimSpace(r), 32)
+	}
+
+	scanPaths := func(txt string) {
+		for _, match := range seedFilePathRe.FindAllStringSubmatch(txt, -1) {
+			if len(match) < 2 {
+				continue
+			}
+			p := strings.TrimRight(match[1], ".,;:!?\"'`)]}")
+			if p == "" || strings.HasPrefix(p, "//") || strings.Contains(p, "://") {
+				continue
+			}
+			if strings.HasPrefix(p, "application/") || strings.HasPrefix(p, "text/") {
+				continue
+			}
+			addUnique(seenPaths, &paths, p, 24)
+		}
+	}
+
+	for _, m := range dropped {
+		if m == nil {
+			continue
+		}
+		role, _ := m["role"].(string)
+		txt := extractMsgText(m)
+
+		// Scan head+tail slices for very large messages so regex extraction stays <5ms.
+		scanText := txt
+		if len(scanText) > 16384 {
+			scanText = scanText[:8192] + "\n" + scanText[len(scanText)-8192:]
+		}
+
+		for _, rm := range archiveRefRe.FindAllStringSubmatch(scanText, -1) {
+			if len(rm) >= 2 {
+				addUnique(seenRefs, &allRefs, rm[1], 32)
+			}
+		}
+		scanPaths(scanText)
+
+		switch role {
+		case "user":
+			clean := strings.TrimSpace(scanText)
+			if clean != "" {
+				if firstUser == "" {
+					firstUser = clipLine(clean, 380)
+				}
+				latestUser = clipLine(clean, 380)
+			}
+			for _, line := range strings.Split(scanText, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if len(trimmed) >= 12 && isConstraintLine(trimmed) {
+					addUnique(seenConstraints, &constraints, clipLine(trimmed, 180), 10)
+				}
+			}
+		case "assistant":
+			if tcs, ok := m["tool_calls"].([]any); ok {
+				for _, item := range tcs {
+					tc, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					fn, _ := tc["function"].(map[string]any)
+					if fn == nil {
+						continue
+					}
+					name, _ := fn["name"].(string)
+					argsStr := ""
+					switch av := fn["arguments"].(type) {
+					case string:
+						argsStr = av
+					default:
+						if b, err := json.Marshal(av); err == nil {
+							argsStr = string(b)
+						}
+					}
+					scanPaths(argsStr)
+					entry := fmt.Sprintf("%s(%s)", name, clipLine(argsStr, 90))
+					addUnique(seenTools, &toolOutcomes, entry, 12)
+				}
+			}
+			for _, line := range strings.Split(scanText, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if len(trimmed) >= 12 && isConstraintLine(trimmed) {
+					addUnique(seenConstraints, &constraints, clipLine(trimmed, 180), 10)
+				}
+			}
+		case "tool":
+			if strings.Contains(scanText, "[Archived verbatim to disk:") {
+				addUnique(seenTools, &toolOutcomes, clipLine(scanText, 140), 12)
+				continue
+			}
+			matchedOutcome := false
+			for _, line := range strings.Split(scanText, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed != "" && isOutcomeLine(trimmed) {
+					addUnique(seenTools, &toolOutcomes, "tool: "+clipLine(trimmed, 140), 12)
+					matchedOutcome = true
+				}
+			}
+			if !matchedOutcome && strings.TrimSpace(scanText) != "" {
+				addUnique(seenTools, &toolOutcomes, "tool: "+clipLine(scanText, 120), 12)
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("[Context Compacted Summary] (Binding-State Seed)\n")
+	fmt.Fprintf(&b, "session_id: %s\n", sessionID)
+	fmt.Fprintf(&b, "archived_turns: %d\n", len(dropped))
+	if len(allRefs) > 0 {
+		fmt.Fprintf(&b, "archived_refs: %s\n", strings.Join(allRefs, ", "))
+	}
+	fmt.Fprintf(&b, "recall: call recall_archive(query=\"...\", ref=\"...\", session_id=%q) on qwen4-health MCP for 100%% verbatim lines.\n", sessionID)
+
+	if firstUser != "" || latestUser != "" {
+		b.WriteString("\n## Original Goal & Latest Directives\n")
+		if firstUser != "" {
+			fmt.Fprintf(&b, "- Goal: %s\n", firstUser)
+		}
+		if latestUser != "" && latestUser != firstUser {
+			fmt.Fprintf(&b, "- Latest: %s\n", latestUser)
+		}
+	}
+	if len(constraints) > 0 {
+		b.WriteString("\n## Hard Constraints & Decisions\n")
+		for _, c := range constraints {
+			fmt.Fprintf(&b, "- %s\n", c)
+		}
+	}
+	if len(paths) > 0 {
+		b.WriteString("\n## Touched File Paths\n")
+		b.WriteString("- " + strings.Join(paths, ", ") + "\n")
+	}
+	if len(toolOutcomes) > 0 {
+		b.WriteString("\n## Tool Calls & Outcomes\n")
+		for _, t := range toolOutcomes {
+			fmt.Fprintf(&b, "- %s\n", t)
+		}
+	}
+
+	out := b.String()
+	if len(out) > maxDeterministicSeed {
+		cut := maxDeterministicSeed - 16
+		for cut > 0 && (out[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		out = out[:cut] + "\n[...truncated]"
+	}
+	return out
 }
 
 // ApplyRules mutates the /v1/chat/completions payload in place according to all Qwen4 Guard rules.
@@ -512,7 +733,7 @@ func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
 	g.applyRulesWithHeaders(ctx, nil, body, nil)
 }
 
-func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, body map[string]any, onCompacting func()) bool {
+func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, body map[string]any, onCompacting func()) bool {
 	model, _ := body["model"].(string)
 	if !IsQwen4Model(model) {
 		if g.Stats != nil {
@@ -534,9 +755,6 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 	if rawMsgs, ok := body["messages"].([]any); ok {
 		messages = rawMsgs
 		sessionID := deriveSessionID(headers, messages)
-		if n := trimToolOutputsWithArchive(g.Archive, sessionID, messages); n > 0 && g.Stats != nil {
-			g.Stats.IncToolTrims(n, fmt.Sprintf("offloaded/trimmed %d oversized tool output(s)", n))
-		}
 		messages, loopBroken = g.checkAndBreakLoop(messages)
 		body["messages"] = messages
 		est = EstimateTokens(messages, tools)
@@ -556,7 +774,8 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 			projectID = memory.DetectProjectID(headers, messages)
 		}
 
-		// Restore persisted project memory on new sessions (<= 2 non-system messages)
+		// Restore persisted project memory on new sessions (<= 2 non-system messages),
+		// appending at the end of the Turn 1 user message so messages[0] stays untouched.
 		if projectID != "" && nonSysCount <= 2 {
 			if rec, err := g.Memory.LoadFresh(projectID, memory.DefaultMaxAge); err == nil && rec != nil {
 				messages = injectRestoredMemory(messages, rec.Summary)
@@ -572,30 +791,43 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 			}
 		}
 
-		if est > compactAt && nonSysCount >= 6 {
-			middle := messages[idx : len(messages)-4]
-			tail := messages[len(messages)-4:]
-			if g.Archive != nil {
-				if err := g.Archive.AppendTurns(sessionID, middle); err != nil {
-					log.Printf("[guard] archive append error: %v", err)
+		// Strictly append-only below CompactAt: only mask/compact once est >= compactAt.
+		if est >= compactAt {
+			// Stage A: Observation masking on historical tool outputs (>4000 chars, >2 turns old).
+			nTrim, offloadedRefs := trimToolOutputsWithArchive(g.Archive, sessionID, messages)
+			if nTrim > 0 {
+				body["messages"] = messages
+				est = EstimateTokens(messages, tools)
+				if g.Stats != nil {
+					g.Stats.IncToolTrims(nTrim, fmt.Sprintf("masked %d oversized tool output(s) to disk", nTrim))
 				}
 			}
-			if onCompacting != nil {
-				onCompacting()
-			}
-			summary, err := g.summarizeMiddle(ctx, middle)
-			if err != nil {
-				log.Printf("[guard] compaction upstream error: %v", err)
-			} else if summary != "" {
+
+			// Stage B: Deterministic Binding-State Seed only if still >= CompactAt after Stage A.
+			if est >= compactAt && nonSysCount >= 6 {
+				tCompact := time.Now()
+				middle := messages[idx : len(messages)-4]
+				tail := messages[len(messages)-4:]
+				if g.Archive != nil {
+					if err := g.Archive.AppendTurns(sessionID, middle); err != nil {
+						log.Printf("[guard] archive append error: %v", err)
+					}
+				}
+				if onCompacting != nil {
+					onCompacting()
+				}
+				droppedMsgs := make([]Message, 0, len(middle))
+				for _, item := range middle {
+					if m, ok := item.(map[string]any); ok {
+						droppedMsgs = append(droppedMsgs, m)
+					}
+				}
+				seedContent := buildDeterministicSeed(droppedMsgs, sessionID, offloadedRefs)
 				if projectID != "" && g.Memory != nil && memory.Enabled() {
-					if err := g.Memory.Save(projectID, summary); err != nil {
+					if err := g.Memory.Save(projectID, seedContent); err != nil {
 						log.Printf("[guard] project memory save error: %v", err)
 					}
 				}
-				seedContent := fmt.Sprintf(
-					"[Context Compacted Summary] (Binding-State Seed)\nsession_id: %s\narchived_turns: %d (lossless verbatim turns stored on disk; call recall_archive(session_id=%q, query=\"...\") on qwen4-health MCP if exact lines are needed)\n\n%s",
-					sessionID, len(middle), sessionID, summary,
-				)
 				compacted := make([]any, 0, len(sysPrefix)+2+len(tail))
 				compacted = append(compacted, sysPrefix...)
 				compacted = append(compacted,
@@ -604,9 +836,10 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 				)
 				compacted = append(compacted, tail...)
 				newEst := EstimateTokens(compacted, tools)
-				log.Printf("[guard] compacted ~%d -> ~%d tokens (session=%s)", est, newEst, sessionID)
+				compactMs := time.Since(tCompact).Milliseconds()
+				log.Printf("[guard] compacted ~%d -> ~%d tokens (compact_ms=%d, session=%s)", est, newEst, compactMs, sessionID)
 				if g.Stats != nil {
-					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens (session=%s)", est, newEst, sessionID))
+					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens (compact_ms=%d, session=%s)", est, newEst, compactMs, sessionID))
 				}
 				messages = compacted
 				body["messages"] = messages
@@ -708,7 +941,7 @@ func injectRestoredMemory(messages []any, summary string) []any {
 				for k, v := range m {
 					cp[k] = v
 				}
-				cp["content"] = note + "\n\n" + s
+				cp["content"] = s + "\n\n" + note
 				out := make([]any, len(messages))
 				copy(out, messages)
 				out[i] = cp

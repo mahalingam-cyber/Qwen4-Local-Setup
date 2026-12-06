@@ -221,8 +221,8 @@ func TestGuard_ProjectMemorySaveAndRestore(t *testing.T) {
 		t.Fatalf("expected system prompt untouched for KV cache, got %q", sysContent)
 	}
 	userContent := msgs[1].(map[string]any)["content"].(string)
-	if !strings.Contains(userContent, "[Restored Project Memory]") || !strings.Contains(userContent, "compacted summary") {
-		t.Fatalf("expected restored project memory in first user message, got %q", userContent)
+	if !strings.HasPrefix(userContent, "what did we do last time?") || !strings.Contains(userContent, "[Restored Project Memory]") || !strings.Contains(userContent, "Binding-State Seed") {
+		t.Fatalf("expected tail-appended restored project memory in first user message, got %q", userContent)
 	}
 }
 

@@ -2,6 +2,8 @@ package guard
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -13,10 +15,48 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 	_, up := newMockUpstream()
 	defer up.Close()
 
+	// Mock code-index-mcp (:4028) server
+	ciSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "repo_map", "description": "repo tree", "inputSchema": map[string]any{"type": "object"}},
+						{"name": "search_symbols", "description": "symbol search", "inputSchema": map[string]any{"type": "object"}},
+						{"name": "get_slice", "description": "file slice", "inputSchema": map[string]any{"type": "object"}},
+					},
+				},
+			})
+		case "tools/call":
+			toolName, _ := req.Params["name"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "proxied:" + toolName}},
+					"isError": false,
+				},
+			})
+		}
+	}))
+	defer ciSrv.Close()
+
 	g, err := New(up.URL, 100000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.CodeIndexMCPURL = ciSrv.URL
 	g.Archive = archive.NewStore(t.TempDir())
 	defer g.Close()
 	gs := httptest.NewServer(g)
@@ -32,14 +72,16 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 		t.Fatalf("initialize failed: st=%d raw=%s", st, string(raw))
 	}
 
-	// 2. tools/list
+	// 2. tools/list exposes all 5 unified tools
 	st, raw = postJSON(t, gs.URL+"/mcp", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/list",
 	})
-	if st != 200 || !strings.Contains(string(raw), `"get_runtime_health"`) || !strings.Contains(string(raw), `"recall_archive"`) {
-		t.Fatalf("tools/list failed: st=%d raw=%s", st, string(raw))
+	for _, want := range []string{`"get_runtime_health"`, `"recall_archive"`, `"repo_map"`, `"search_symbols"`, `"get_slice"`} {
+		if st != 200 || !strings.Contains(string(raw), want) {
+			t.Fatalf("tools/list missing %s: st=%d raw=%s", want, st, string(raw))
+		}
 	}
 
 	// 3. tools/call -> get_runtime_health
@@ -113,5 +155,56 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 	})
 	if st != 200 || !strings.Contains(string(raw), `"isError":true`) {
 		t.Fatalf("expected path traversal rejection with isError:true, got st=%d raw=%s", st, string(raw))
+	}
+
+	// 5. tools/call proxied to code-index-mcp
+	for _, toolName := range []string{"repo_map", "search_symbols", "get_slice"} {
+		st, raw = postJSON(t, gs.URL+"/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      7,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": map[string]any{"repo_path": "/tmp"},
+			},
+		})
+		if st != 200 || !strings.Contains(string(raw), "proxied:"+toolName) {
+			t.Fatalf("proxy tools/call %s failed: st=%d raw=%s", toolName, st, string(raw))
+		}
+	}
+
+	// 6. Graceful degradation when code-index-mcp is unreachable
+	ciSrv.Close()
+	g2, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2.CodeIndexMCPURL = ciSrv.URL
+	defer g2.Close()
+	gs2 := httptest.NewServer(g2)
+	defer gs2.Close()
+
+	st, raw = postJSON(t, gs2.URL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "tools/list",
+	})
+	if st != 200 || !strings.Contains(string(raw), `"get_runtime_health"`) || !strings.Contains(string(raw), `"recall_archive"`) {
+		t.Fatalf("expected local 2 tools when code-index-mcp is down, got st=%d raw=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), `"repo_map"`) {
+		t.Fatalf("did not expect repo_map when code-index-mcp is unreachable: %s", string(raw))
+	}
+	st, raw = postJSON(t, gs2.URL+"/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      9,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "repo_map",
+			"arguments": map[string]any{"repo_path": "/tmp"},
+		},
+	})
+	if st != 200 || !strings.Contains(string(raw), `"isError":true`) {
+		t.Fatalf("expected isError:true when code-index-mcp unreachable, got st=%d raw=%s", st, string(raw))
 	}
 }

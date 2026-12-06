@@ -24,11 +24,12 @@ type Config struct {
 	RouterAutoload bool
 
 	Host           string
-	Port           int
-	Guard          bool
-	UpstreamPort   int
-	GuardCompactAt int
-	APIKey         string
+	Port            int
+	Guard           bool
+	UpstreamPort    int
+	GuardCompactAt  int
+	CodeIndexMCPURL string
+	APIKey          string
 	Parallel       int
 	Timeout        int
 	LogFile        string
@@ -128,8 +129,9 @@ func DefaultConfig() Config {
 		Host:           envStr("HOST", "127.0.0.1"),
 		Port:           envInt("PORT", 4026),
 		Guard:          envBool("GUARD", true),
-		UpstreamPort:   envInt("UPSTREAM_PORT", 4027),
-		GuardCompactAt: envInt("GUARD_COMPACT_AT", compactAt),
+		UpstreamPort:    envInt("UPSTREAM_PORT", 4027),
+		GuardCompactAt:  envInt("GUARD_COMPACT_AT", compactAt),
+		CodeIndexMCPURL: envStr("QWEN4_CODE_INDEX_MCP", "http://127.0.0.1:4028/mcp"),
 		APIKey:         os.Getenv("QWEN4_API_KEY"),
 		Parallel:       envInt("PARALLEL", 1),
 		Timeout:        envInt("TIMEOUT", 600),

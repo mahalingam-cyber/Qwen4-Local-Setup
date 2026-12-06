@@ -90,3 +90,38 @@ func TestStore_RejectsPathTraversalAndCapsMaxChars(t *testing.T) {
 		t.Fatalf("expected Recall capped at %d chars, got %d", DefaultMaxRecallChars, len(got))
 	}
 }
+
+func TestStore_RankedRecallMultiTermAndRecency(t *testing.T) {
+	base := t.TempDir()
+	st := NewStore(base)
+
+	// Tool output with two matching lines: one matches 1 term, one matches both terms
+	content := "alpha only line\nbeta only line\nalpha and beta exact_match line\n"
+	ref, _, err := st.SaveToolOutput("sess_rank", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Earlier and later turns in archive.jsonl
+	if err := st.AppendTurns("sess_rank", []any{
+		map[string]any{"role": "user", "content": "older turn mentioning alpha"},
+		map[string]any{"role": "assistant", "content": "newer turn mentioning alpha and beta together"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.Recall("", "alpha beta", "sess_rank", 12000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected ranked hits, got %q", got)
+	}
+	// Top hits must have score=2 (both terms) before score=1 hits
+	if !strings.Contains(lines[0], "score=2") {
+		t.Fatalf("expected top hit to have score=2, got %q\nall:\n%s", lines[0], got)
+	}
+	if !strings.Contains(got, "ref="+ref) || !strings.Contains(got, "role=assistant") {
+		t.Fatalf("expected ref and role metadata in ranked results, got:\n%s", got)
+	}
+}
