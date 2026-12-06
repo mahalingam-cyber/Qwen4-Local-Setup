@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -37,6 +38,52 @@ const (
 	codeIndexCallTimeout = 10 * time.Second
 	codeIndexCacheTTL    = 60 * time.Second
 )
+
+var closingToolDataRe = regexp.MustCompile(`(?i)</tool_data>`)
+
+func escapeToolData(s string) string {
+	return closingToolDataRe.ReplaceAllString(s, "&lt;/tool_data&gt;")
+}
+
+func wrapToolData(source, content string) string {
+	return fmt.Sprintf("<tool_data source=%q trusted=\"false\">\n%s\n</tool_data>", source, escapeToolData(content))
+}
+
+func wrapForwardedToolResponse(toolName string, rawResp []byte) []byte {
+	var env map[string]any
+	if err := json.Unmarshal(rawResp, &env); err != nil {
+		return rawResp
+	}
+	res, ok := env["result"].(map[string]any)
+	if !ok {
+		return rawResp
+	}
+	content, ok := res["content"].([]any)
+	if !ok {
+		return rawResp
+	}
+	changed := false
+	for _, item := range content {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := m["type"].(string); typ == "text" {
+			if txt, ok := m["text"].(string); ok {
+				m["text"] = wrapToolData(toolName, txt)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return rawResp
+	}
+	updated, err := json.Marshal(env)
+	if err != nil {
+		return rawResp
+	}
+	return updated
+}
 
 func isCodeIndexTool(name string) bool {
 	switch name {
@@ -196,7 +243,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "4.1.3",
+				"version": "5.0.0",
 			},
 		}, nil)
 	case "tools/list":
@@ -276,7 +323,9 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			if effectiveMax <= 0 || effectiveMax > archive.DefaultMaxRecallChars {
 				effectiveMax = archive.DefaultMaxRecallChars
 			}
-			headerReserve := len("[recall_archive  elapsed_ms=99999.99]\n") + len(targetLabel)
+			prefix := fmt.Sprintf("<tool_data source=%q trusted=\"false\">\n", "recall_archive")
+			suffix := "\n</tool_data>"
+			headerReserve := len("[recall_archive  elapsed_ms=99999.99]\n") + len(targetLabel) + len(prefix) + len(suffix)
 			recallLimit := effectiveMax - headerReserve
 			if recallLimit < 1 {
 				recallLimit = 1
@@ -298,13 +347,27 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 				g.Stats.RecordEvent("recall", fmt.Sprintf("%s | %.2f ms", targetLabel, elapsedMs))
 			}
 			header := fmt.Sprintf("[recall_archive %s elapsed_ms=%.2f]", targetLabel, elapsedMs)
-			out := header + "\n" + txt
-			if len(out) > effectiveMax {
-				cut := effectiveMax
-				for cut > 0 && (out[cut]&0xC0) == 0x80 {
-					cut--
+			inner := escapeToolData(header + "\n" + txt)
+			maxInner := effectiveMax - len(prefix) - len(suffix)
+			var out string
+			if maxInner >= 0 {
+				if len(inner) > maxInner {
+					cut := maxInner
+					for cut > 0 && (inner[cut]&0xC0) == 0x80 {
+						cut--
+					}
+					inner = inner[:cut]
 				}
-				out = out[:cut]
+				out = prefix + inner + suffix
+			} else {
+				out = wrapToolData("recall_archive", header+"\n"+txt)
+				if len(out) > effectiveMax {
+					cut := effectiveMax
+					for cut > 0 && (out[cut]&0xC0) == 0x80 {
+						cut--
+					}
+					out = out[:cut]
+				}
 			}
 			writeRPC(w, req.ID, map[string]any{
 				"content": []map[string]any{{"type": "text", "text": out}},
@@ -320,8 +383,9 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 					}, nil)
 					return
 				}
+				wrapped := wrapForwardedToolResponse(p.Name, rawResp)
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(rawResp)
+				_, _ = w.Write(wrapped)
 				return
 			}
 			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool: " + p.Name})

@@ -18,6 +18,7 @@ import (
 
 	"github.com/qwen4-local/qwen4ctl/internal/bench"
 	"github.com/qwen4-local/qwen4ctl/internal/config"
+	"github.com/qwen4-local/qwen4ctl/internal/eval"
 	"github.com/qwen4-local/qwen4ctl/internal/guard"
 	"github.com/qwen4-local/qwen4ctl/internal/hardware"
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
@@ -59,6 +60,17 @@ func main() {
 		reps := fs.Int("reps", 5, "Measured repetitions")
 		_ = fs.Parse(args)
 		err = bench.APIBench(cfg, *pt, *mt, *reps)
+	case "eval":
+		fs := flag.NewFlagSet("eval", flag.ExitOnError)
+		suite := fs.String("suite", "fast", "Eval suite (fast or full)")
+		targetURL := fs.String("url", fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port), "Base URL of live qwen4ctl guard proxy")
+		_ = fs.Parse(args)
+		_, err = eval.Run(eval.Options{
+			BaseURL: *targetURL,
+			APIKey:  cfg.APIKey,
+			Suite:   *suite,
+			Out:     os.Stdout,
+		})
 	case "memory":
 		err = cmdMemory(args)
 	case "service":
@@ -101,6 +113,7 @@ Commands:
   probe                Preflight check, generate models.ini, and print resolved llama-server command
   watch                Live 2s terminal + CSV monitor (tok/s, RAM, swap, VRAM, SM clock, temp)
   api-bench            Run 1 warm-up + 5 measured 4K streaming runs (logs CSV)
+  eval                 Run automated Coding/Canary, BSRR, and Security eval scorecard (--suite fast|full)
   memory list|clear    Manage persisted per-project compacted summaries
   service <action>     Manage systemd user service (install|start|stop|restart|status|logs)
   health | metrics | telemetry | syscheck
@@ -295,6 +308,7 @@ func cmdRun(cfg config.Config) error {
 	}
 	g.CodeIndexMCPURL = cfg.CodeIndexMCPURL
 	g.LoopbackOnly = guard.IsLoopbackHost(cfg.Host)
+	g.SlotSaveDir = cfg.SlotSaveDir
 	defer g.Close()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)

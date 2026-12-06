@@ -28,6 +28,7 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 		"moe-cache-mib = 3450",
 		"moe-cache-cpu-share = 0.98",
 		"cache-ram = 512",
+		"slot-save-path =",
 		"load-mode = mmap",
 		"lazy-mode = on",
 		"override-tensor = per_layer_token_embd=CPU",

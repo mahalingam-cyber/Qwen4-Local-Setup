@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/qwen4-local/qwen4ctl/internal/archive"
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
+	"github.com/qwen4-local/qwen4ctl/internal/telemetry"
 )
 
 const (
@@ -56,6 +58,8 @@ type Guard struct {
 	Stats             *Stats
 	Memory            *memory.Store
 	Archive           *archive.Store
+	Traces            *telemetry.Store
+	SlotSaveDir       string
 	Cloud             CloudConfig
 	CodeIndexMCPURL   string
 	LoopbackOnly      bool
@@ -64,6 +68,17 @@ type Guard struct {
 	mcpCachedTools    []map[string]any
 	mcpCacheExpiry    time.Time
 	keepaliveInterval time.Duration
+
+	slotMu           sync.Mutex
+	slotCtx          context.Context
+	slotCancel       context.CancelFunc
+	slotClosed       bool
+	slotRestoredPort map[string]int
+	slotLastSave     map[string]time.Time
+	slotIdleTimers   map[string]*time.Timer
+	slotClient       *http.Client
+	slotIdleDelay    time.Duration
+	slotSaveCooldown time.Duration
 
 	loopMu      sync.Mutex
 	loopHistory map[string][]string
@@ -74,11 +89,32 @@ type Guard struct {
 	epochOrder []string
 }
 
-// Close releases background resources held by Guard (such as the 1 Hz telemetry sampler).
+// Close releases background resources held by Guard (telemetry sampler, slot timers, trace writer).
 func (g *Guard) Close() {
-	if g != nil && g.Stats != nil {
+	if g == nil {
+		return
+	}
+	g.slotMu.Lock()
+	g.slotClosed = true
+	g.slotMu.Unlock()
+	g.stopSlotTimers()
+	if g.Stats != nil {
 		g.Stats.Stop()
 	}
+	if g.Traces != nil {
+		g.Traces.Close()
+	}
+}
+
+// SetTraces replaces the telemetry Store safely, closing any previous Store.
+func (g *Guard) SetTraces(st *telemetry.Store) {
+	if g == nil {
+		return
+	}
+	if g.Traces != nil && g.Traces != st {
+		g.Traces.Close()
+	}
+	g.Traces = st
 }
 
 // New creates a Guard reverse proxy targeting upstreamBaseURL (e.g. http://127.0.0.1:4027)
@@ -113,6 +149,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Transport: transport,
 		Timeout:   10 * time.Second,
 	}
+	slotCtx, slotCancel := context.WithCancel(context.Background())
 	g := &Guard{
 		UpstreamURL:       u,
 		CtxLimit:          ctxLimit,
@@ -122,11 +159,21 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Stats:             NewStats("Qwen 4 - 35B", compactAt),
 		Memory:            memory.NewStore(""),
 		Archive:           archive.NewStore(""),
+		Traces:            telemetry.NewStore(""),
+		SlotSaveDir:       DefaultSlotDir(),
 		Cloud:             CloudConfigFromEnv(),
 		CodeIndexMCPURL:   codeIndexURL,
 		LoopbackOnly:      true,
 		mcpHubClient:      mcpHubClient,
 		keepaliveInterval: 10 * time.Second,
+		slotCtx:           slotCtx,
+		slotCancel:        slotCancel,
+		slotRestoredPort:  make(map[string]int),
+		slotLastSave:      make(map[string]time.Time),
+		slotIdleTimers:    make(map[string]*time.Timer),
+		slotClient:        newDirectSlotClient(slotSaveTimeout),
+		slotIdleDelay:     defaultSlotIdleDelay,
+		slotSaveCooldown:  defaultSlotSaveCooldown,
 		loopHistory:       make(map[string][]string),
 		epochCache:        make(map[string]compactionEpoch),
 	}
@@ -261,6 +308,9 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/guard/logs":
 		g.handleLogs(w, r)
 		return
+	case r.URL.Path == "/api/guard/traces":
+		g.handleTraces(w, r)
+		return
 	case r.URL.Path == "/api/guard/config":
 		g.handleConfig(w, r)
 		return
@@ -292,6 +342,11 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		isStream := false
 		sseHeadersSent := false
 		guardActive := g.Stats == nil || g.Stats.IsGuardEnabled()
+		meta := &turnTelemetry{
+			TraceID:    newTraceID(),
+			ReqStart:   time.Now(),
+			StatusCode: http.StatusOK,
+		}
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
 				if reqModel, _ := body["model"].(string); strings.EqualFold(strings.TrimSpace(reqModel), "cloud-escalate") {
@@ -301,6 +356,8 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if s, ok := body["stream"].(bool); ok && s {
 					isStream = true
 				}
+				meta.Stream = isStream
+				meta.Model, _ = body["model"].(string)
 				if guardActive {
 					onCompacting := func() {
 						if !isStream || sseHeadersSent {
@@ -316,7 +373,7 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							flusher.Flush()
 						}
 					}
-					loopBroken := g.applyRulesWithHeaders(r.Context(), r.Header, body, onCompacting)
+					loopBroken := g.applyRulesWithHeaders(r.Context(), r.Header, body, onCompacting, meta)
 					if loopBroken && g.Cloud.Enabled() && g.Cloud.OnLoop && !sseHeadersSent {
 						g.handleCloudEscalate(w, r, body)
 						return
@@ -330,16 +387,19 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if isStream {
-				g.handleStreamingWithKeepalive(w, r, raw, sseHeadersSent)
+				g.handleStreamingWithKeepalive(w, r, raw, sseHeadersSent, meta)
 				return
 			}
 			if guardActive && SelfHealEnabled() && body != nil {
-				g.handleNonStreamingWithSelfHeal(w, r, body, raw)
+				g.handleNonStreamingWithSelfHeal(w, r, body, raw, meta)
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			r.ContentLength = int64(len(raw))
 			r.Header.Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+			g.Proxy.ServeHTTP(w, r)
+			g.recordTurnTelemetry(meta)
+			return
 		} else {
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}
@@ -914,11 +974,14 @@ func buildDeterministicSeed(dropped []Message, sessionID string, refs []string) 
 
 // ApplyRules mutates the /v1/chat/completions payload in place according to all Qwen4 Guard rules.
 func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
-	g.applyRulesWithHeaders(ctx, nil, body, nil)
+	g.applyRulesWithHeaders(ctx, nil, body, nil, nil)
 }
 
-func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, body map[string]any, onCompacting func()) bool {
+func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, body map[string]any, onCompacting func(), meta *turnTelemetry) bool {
 	model, _ := body["model"].(string)
+	if meta != nil {
+		meta.Model = model
+	}
 	if !IsQwen4Model(model) {
 		if g.Stats != nil {
 			g.Stats.RecordRequest(model, 0)
@@ -939,6 +1002,10 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 	if rawMsgs, ok := body["messages"].([]any); ok {
 		messages = rawMsgs
 		sessionID := deriveSessionID(headers, messages)
+		if meta != nil {
+			meta.SessionID = sessionID
+		}
+		g.MaybeRestoreSlot(ctx, sessionID)
 
 		var sysPrefix []any
 		idx := 0
@@ -984,6 +1051,9 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 				spliced = append(spliced, messages[ep.CutIndex:]...)
 				splicedHeaderLen = len(sysPrefix) + 2
 				splicedCutBase = ep.CutIndex
+				if meta != nil {
+					meta.EpochCutIndex = ep.CutIndex
+				}
 				messages = spliced
 				body["messages"] = messages
 				idx = len(sysPrefix)
@@ -1060,6 +1130,12 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 				if g.Stats != nil {
 					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens (compact_ms=%d, session=%s)", est, newEst, compactMs, sessionID))
 				}
+				if meta != nil {
+					meta.CompactionTriggered = true
+					meta.CompactMs = compactMs
+					meta.EpochCutIndex = newCutIndex
+				}
+				g.SaveSlotAsync(sessionID)
 				messages = compacted
 				body["messages"] = messages
 				est = newEst
@@ -1067,6 +1143,9 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 		}
 	} else {
 		est = EstimateTokens(nil, tools)
+	}
+	if meta != nil {
+		meta.PromptTokensEst = est
 	}
 	if g.Stats != nil {
 		g.Stats.RecordRequest(model, est)
@@ -1168,7 +1247,164 @@ func injectRestoredMemory(messages []any, summary string) []any {
 	return messages
 }
 
-func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Request, rawReq []byte, sseHeadersSent bool) {
+type turnTelemetry struct {
+	TraceID             string
+	SessionID           string
+	Model               string
+	Stream              bool
+	PromptTokensEst     int
+	PromptTokensActual  int
+	CompletionTokens    int
+	TokensCached        int
+	DecodeTPS           float64
+	TTFTMs              float64
+	CompactionTriggered bool
+	CompactMs           int64
+	EpochCutIndex       int
+	StatusCode          int
+	Aborted             bool
+	ReqStart            time.Time
+}
+
+func newTraceID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "tr_" + hex.EncodeToString(b[:])
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	return "tr_" + hex.EncodeToString(sum[:8])
+}
+
+func (m *turnTelemetry) ingestPayload(payload []byte) (int, bool) {
+	if m == nil || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return 0, false
+	}
+	var parsed struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []any  `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+		Timings struct {
+			CacheN             int     `json:"cache_n"`
+			PromptN            int     `json:"prompt_n"`
+			PredictedN         int     `json:"predicted_n"`
+			PredictedPerSecond float64 `json:"predicted_per_second"`
+			PromptMs           float64 `json:"prompt_ms"`
+		} `json:"timings"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return 0, false
+	}
+	hasContent := false
+	for _, ch := range parsed.Choices {
+		if ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || len(ch.Delta.ToolCalls) > 0 {
+			hasContent = true
+			break
+		}
+	}
+	if parsed.Usage.PromptTokens > 0 {
+		m.PromptTokensActual = parsed.Usage.PromptTokens
+	} else if parsed.Timings.CacheN+parsed.Timings.PromptN > 0 {
+		m.PromptTokensActual = parsed.Timings.CacheN + parsed.Timings.PromptN
+	}
+	if parsed.Usage.PromptTokensDetails.CachedTokens > 0 {
+		m.TokensCached = parsed.Usage.PromptTokensDetails.CachedTokens
+	} else if parsed.Timings.CacheN > 0 {
+		m.TokensCached = parsed.Timings.CacheN
+	}
+	if parsed.Usage.CompletionTokens > 0 {
+		m.CompletionTokens = parsed.Usage.CompletionTokens
+	} else if parsed.Timings.PredictedN > 0 {
+		m.CompletionTokens = parsed.Timings.PredictedN
+	}
+	if parsed.Timings.PredictedPerSecond > 0 {
+		m.DecodeTPS = parsed.Timings.PredictedPerSecond
+	}
+	if m.TTFTMs == 0 && parsed.Timings.PromptMs > 0 {
+		m.TTFTMs = parsed.Timings.PromptMs
+	}
+	return m.PromptTokensActual, hasContent
+}
+
+func (g *Guard) recordTurnTelemetry(meta *turnTelemetry) {
+	if g == nil || meta == nil {
+		return
+	}
+	totalMs := float64(time.Since(meta.ReqStart).Microseconds()) / 1000.0
+	kvRatio := 0.0
+	if meta.PromptTokensActual > 0 && meta.TokensCached > 0 {
+		kvRatio = float64(meta.TokensCached) / float64(meta.PromptTokensActual)
+		if kvRatio > 1 {
+			kvRatio = 1
+		}
+	}
+	if g.Traces != nil {
+		g.Traces.Record(telemetry.TraceRecord{
+			Timestamp:           time.Now().UTC().Format(time.RFC3339Nano),
+			TraceID:             meta.TraceID,
+			SessionID:           meta.SessionID,
+			Model:               meta.Model,
+			Stream:              meta.Stream,
+			PromptTokensEst:     meta.PromptTokensEst,
+			PromptTokensActual:  meta.PromptTokensActual,
+			CompletionTokens:    meta.CompletionTokens,
+			TokensCached:        meta.TokensCached,
+			KVHitRatio:          kvRatio,
+			TTFTMs:              meta.TTFTMs,
+			TotalMs:             totalMs,
+			DecodeTPS:           meta.DecodeTPS,
+			CompactionTriggered: meta.CompactionTriggered,
+			CompactMs:           meta.CompactMs,
+			EpochCutIndex:       meta.EpochCutIndex,
+			StatusCode:          meta.StatusCode,
+			Aborted:             meta.Aborted,
+		})
+	}
+	if meta.SessionID != "" && IsQwen4Model(meta.Model) && meta.StatusCode == http.StatusOK && !meta.Aborted {
+		g.ScheduleSlotSave(meta.SessionID)
+	}
+}
+
+func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Request, rawReq []byte, sseHeadersSent bool, meta *turnTelemetry) {
+	var firstDataTime, firstContentTime time.Time
+	contentChunks := 0
+	defer func() {
+		if meta == nil {
+			return
+		}
+		if r.Context().Err() != nil {
+			meta.Aborted = true
+		}
+		firstTok := firstContentTime
+		if firstTok.IsZero() {
+			firstTok = firstDataTime
+		}
+		if !firstTok.IsZero() && !meta.ReqStart.IsZero() {
+			meta.TTFTMs = float64(firstTok.Sub(meta.ReqStart).Microseconds()) / 1000.0
+			if meta.DecodeTPS == 0 {
+				genS := time.Since(firstTok).Seconds()
+				toks := meta.CompletionTokens
+				if toks == 0 {
+					toks = contentChunks
+				}
+				if genS > 0 && toks > 1 {
+					meta.DecodeTPS = float64(toks-1) / genS
+				}
+			}
+		}
+		g.recordTurnTelemetry(meta)
+	}()
+
 	flusher, _ := w.(http.Flusher)
 	if !sseHeadersSent {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1186,6 +1422,9 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 	target := strings.TrimRight(g.UpstreamURL.String(), "/") + r.URL.RequestURI()
 	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, target, bytes.NewReader(rawReq))
 	if err != nil {
+		if meta != nil {
+			meta.StatusCode = http.StatusBadGateway
+		}
 		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", err.Error())
 		if flusher != nil {
 			flusher.Flush()
@@ -1229,10 +1468,16 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 	for resp == nil {
 		select {
 		case <-r.Context().Done():
+			if meta != nil {
+				meta.Aborted = true
+			}
 			log.Printf("[guard] client disconnected -> aborted upstream")
 			return
 		case <-ticker.C:
 			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				if meta != nil {
+					meta.Aborted = true
+				}
 				log.Printf("[guard] client disconnected -> aborted upstream")
 				return
 			}
@@ -1242,8 +1487,14 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 		case res := <-respCh:
 			if res.err != nil {
 				if r.Context().Err() != nil {
+					if meta != nil {
+						meta.Aborted = true
+					}
 					log.Printf("[guard] client disconnected -> aborted upstream")
 					return
+				}
+				if meta != nil {
+					meta.StatusCode = http.StatusBadGateway
 				}
 				_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q,\"type\":\"guard_error\"}}\n\n", res.err.Error())
 				if flusher != nil {
@@ -1263,6 +1514,9 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 		_ = resp.Body.Close()
 	}()
 
+	if meta != nil {
+		meta.StatusCode = resp.StatusCode
+	}
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream HTTP %d: %s\"}}\n\n", resp.StatusCode, strings.TrimSpace(string(errBody)))
@@ -1276,10 +1530,32 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if g.Stats != nil && bytes.HasPrefix(line, []byte("data:")) && bytes.Contains(line, []byte(`"prompt_tokens"`)) {
-				g.recordUsagePromptTokens(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:"))))
+			if bytes.HasPrefix(line, []byte("data:")) {
+				payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+				if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+					if firstDataTime.IsZero() {
+						firstDataTime = time.Now()
+					}
+					if meta != nil {
+						pt, hasContent := meta.ingestPayload(payload)
+						if hasContent {
+							if firstContentTime.IsZero() {
+								firstContentTime = time.Now()
+							}
+							contentChunks++
+						}
+						if g.Stats != nil && pt > 0 {
+							g.Stats.SetLastPromptTokens(pt)
+						}
+					} else if g.Stats != nil && bytes.Contains(payload, []byte(`"prompt_tokens"`)) {
+						g.recordUsagePromptTokens(payload)
+					}
+				}
 			}
 			if _, werr := w.Write(line); werr != nil {
+				if meta != nil {
+					meta.Aborted = true
+				}
 				log.Printf("[guard] client disconnected -> aborted upstream")
 				return
 			}
@@ -1289,6 +1565,9 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 		}
 		if err != nil {
 			if r.Context().Err() != nil {
+				if meta != nil {
+					meta.Aborted = true
+				}
 				log.Printf("[guard] client disconnected -> aborted upstream")
 			}
 			return

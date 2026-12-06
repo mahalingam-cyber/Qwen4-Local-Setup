@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,7 +63,209 @@ type searchHit struct {
 	exactPhrase  bool
 	tsUnixNano   int64
 	lineNo       int
+	docLen       int
+	tf           map[string]int
+	bm25Score    float64
 	formatted    string
+}
+
+const (
+	bm25K1 = 1.2
+	bm25B  = 0.75
+)
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func isLowerByte(c byte) bool { return c >= 'a' && c <= 'z' }
+func isUpperByte(c byte) bool { return c >= 'A' && c <= 'Z' }
+
+// tokenizeCode splits text on non-alphanumeric delimiters (snake_case, kebab-case, punctuation)
+// and CamelCase boundaries, emitting lowercase sub-tokens plus full CamelCase compound identifiers.
+func tokenizeCode(text string) []string {
+	if text == "" {
+		return nil
+	}
+	var tokens []string
+	n := len(text)
+	i := 0
+	for i < n {
+		for i < n && !isASCIIAlphaNum(text[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && isASCIIAlphaNum(text[i]) {
+			i++
+		}
+		seg := text[start:i]
+		subStart := 0
+		subCount := 0
+		for j := 1; j < len(seg); j++ {
+			split := false
+			if isUpperByte(seg[j]) && isLowerByte(seg[j-1]) {
+				split = true
+			} else if isUpperByte(seg[j]) && isUpperByte(seg[j-1]) && j+1 < len(seg) && isLowerByte(seg[j+1]) {
+				split = true
+			}
+			if split {
+				tokens = append(tokens, strings.ToLower(seg[subStart:j]))
+				subStart = j
+				subCount++
+			}
+		}
+		tokens = append(tokens, strings.ToLower(seg[subStart:]))
+		subCount++
+		if subCount > 1 {
+			tokens = append(tokens, strings.ToLower(seg))
+		}
+	}
+	return tokens
+}
+
+func buildQueryTokens(query string) []string {
+	raw := tokenizeCode(query)
+	if len(raw) == 0 {
+		for _, f := range strings.Fields(strings.ToLower(query)) {
+			raw = append(raw, f)
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func scoreCandidateLine(rawText, lowText, qLower string, qTokens []string) (matched int, exact bool, docLen int, tf map[string]int) {
+	anySub := false
+	for _, qt := range qTokens {
+		if strings.Contains(lowText, qt) {
+			anySub = true
+			break
+		}
+	}
+	if !anySub {
+		return 0, false, 0, nil
+	}
+
+	tokSource := rawText
+	if len(tokSource) > 65536 {
+		tokSource = tokSource[:32768] + "\n" + tokSource[len(tokSource)-32768:]
+	}
+	docTokens := tokenizeCode(tokSource)
+	docLen = len(docTokens)
+	if len(rawText) > 65536 {
+		docLen = len(rawText) / 6
+	}
+	if docLen < 1 {
+		docLen = 1
+	}
+
+	tf = make(map[string]int, len(qTokens))
+	qSet := make(map[string]struct{}, len(qTokens))
+	for _, qt := range qTokens {
+		qSet[qt] = struct{}{}
+	}
+	for _, dt := range docTokens {
+		if _, want := qSet[dt]; want {
+			tf[dt]++
+		}
+	}
+	for _, qt := range qTokens {
+		if tf[qt] == 0 && strings.Contains(lowText, qt) {
+			tf[qt] = 1
+		}
+	}
+	matched = len(tf)
+	if matched == 0 {
+		return 0, false, 0, nil
+	}
+	exact = qLower != "" && strings.Contains(lowText, qLower)
+	return matched, exact, docLen, tf
+}
+
+func rankHitsBM25(hits []searchHit, totalDocs int, sumDocLen int64, qTokens []string, nowNano int64) {
+	if len(hits) == 0 {
+		return
+	}
+	if totalDocs < len(hits) {
+		totalDocs = len(hits)
+	}
+	avgdl := 12.0
+	if totalDocs > 0 && sumDocLen > 0 {
+		avgdl = float64(sumDocLen) / float64(totalDocs)
+	}
+	if avgdl < 1.0 {
+		avgdl = 1.0
+	}
+
+	df := make(map[string]int, len(qTokens))
+	for _, h := range hits {
+		for qt := range h.tf {
+			df[qt]++
+		}
+	}
+
+	qCount := float64(len(qTokens))
+	if qCount < 1 {
+		qCount = 1
+	}
+	for i := range hits {
+		h := &hits[i]
+		bm25 := 0.0
+		dl := float64(h.docLen)
+		if dl < 1 {
+			dl = 1
+		}
+		for _, qt := range qTokens {
+			tf := float64(h.tf[qt])
+			if tf <= 0 {
+				continue
+			}
+			nDF := float64(df[qt])
+			idf := math.Log(1.0 + (float64(totalDocs)-nDF+0.5)/(nDF+0.5))
+			denom := tf + bm25K1*(1.0-bm25B+bm25B*(dl/avgdl))
+			bm25 += idf * ((tf * (bm25K1 + 1.0)) / denom)
+		}
+		coord := float64(h.matchedTerms) / qCount
+		exactBonus := 0.0
+		if h.exactPhrase {
+			exactBonus = 2.0 * qCount
+		}
+		ageHours := 0.0
+		if h.tsUnixNano > 0 && nowNano > h.tsUnixNano {
+			ageHours = float64(nowNano-h.tsUnixNano) / float64(time.Hour)
+		}
+		recencyMult := 1.0 / (1.0 + 0.01*ageHours)
+		h.bm25Score = (bm25 + exactBonus) * coord * recencyMult
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].matchedTerms != hits[j].matchedTerms {
+			return hits[i].matchedTerms > hits[j].matchedTerms
+		}
+		if math.Abs(hits[i].bm25Score-hits[j].bm25Score) > 1e-9 {
+			return hits[i].bm25Score > hits[j].bm25Score
+		}
+		if hits[i].exactPhrase != hits[j].exactPhrase {
+			return hits[i].exactPhrase
+		}
+		if hits[i].tsUnixNano != hits[j].tsUnixNano {
+			return hits[i].tsUnixNano > hits[j].tsUnixNano
+		}
+		return hits[i].lineNo > hits[j].lineNo
+	})
 }
 
 // Store manages lossless per-session tool outputs and compacted turn logs on disk,
@@ -595,15 +798,7 @@ func (s *Store) Recall(ref, query, sessionID string, maxChars int) (string, erro
 
 	if query != "" {
 		qLower := strings.ToLower(query)
-		rawTerms := strings.Fields(qLower)
-		termSeen := make(map[string]struct{}, len(rawTerms))
-		terms := make([]string, 0, len(rawTerms))
-		for _, t := range rawTerms {
-			if _, ok := termSeen[t]; !ok {
-				termSeen[t] = struct{}{}
-				terms = append(terms, t)
-			}
-		}
+		terms := buildQueryTokens(query)
 		if len(terms) == 0 {
 			return "No matching archived entries found.", nil
 		}
@@ -621,28 +816,24 @@ func (s *Store) Recall(ref, query, sessionID string, maxChars int) (string, erro
 		}
 
 		var hits []searchHit
+		totalDocs := 0
+		var sumDocLen int64
 		for _, sess := range sessions {
-			if hotHits, ok := s.searchHotSession(sess, qLower, terms); ok {
+			if hotHits, nDocs, nLen, ok := s.searchHotSession(sess, qLower, terms); ok {
 				hits = append(hits, hotHits...)
+				totalDocs += nDocs
+				sumDocLen += nLen
 				continue
 			}
-			hits = append(hits, s.searchDiskSession(sess, qLower, terms)...)
+			diskHits, nDocs, nLen := s.searchDiskSession(sess, qLower, terms)
+			hits = append(hits, diskHits...)
+			totalDocs += nDocs
+			sumDocLen += nLen
 		}
 		if len(hits) == 0 {
 			return "No matching archived entries found.", nil
 		}
-		sort.Slice(hits, func(i, j int) bool {
-			if hits[i].matchedTerms != hits[j].matchedTerms {
-				return hits[i].matchedTerms > hits[j].matchedTerms
-			}
-			if hits[i].exactPhrase != hits[j].exactPhrase {
-				return hits[i].exactPhrase
-			}
-			if hits[i].tsUnixNano != hits[j].tsUnixNano {
-				return hits[i].tsUnixNano > hits[j].tsUnixNano
-			}
-			return hits[i].lineNo > hits[j].lineNo
-		})
+		rankHitsBM25(hits, totalDocs, sumDocLen, terms, time.Now().UnixNano())
 
 		var b strings.Builder
 		for _, h := range hits {
@@ -728,11 +919,11 @@ func (s *Store) isSessionComplete(sessionID string) bool {
 	return ok
 }
 
-func (s *Store) searchHotSession(sess, qLower string, terms []string) ([]searchHit, bool) {
+func (s *Store) searchHotSession(sess, qLower string, terms []string) ([]searchHit, int, int64, bool) {
 	s.cacheMu.RLock()
 	if !s.sessComplete[sess] {
 		s.cacheMu.RUnlock()
-		return nil, false
+		return nil, 0, 0, false
 	}
 	turns := make([]hotTurnEntry, len(s.hotTurns[sess]))
 	copy(turns, s.hotTurns[sess])
@@ -748,38 +939,42 @@ func (s *Store) searchHotSession(sess, qLower string, terms []string) ([]searchH
 	sort.Slice(tools, func(i, j int) bool { return tools[i].key.ref < tools[j].key.ref })
 
 	var hits []searchHit
+	totalDocs := 0
+	var sumDocLen int64
 	for _, t := range turns {
+		totalDocs++
 		low := strings.ToLower(t.rawLine)
-		matched := 0
-		for _, term := range terms {
-			if strings.Contains(low, term) {
-				matched++
-			}
-		}
+		matched, exact, docLen, tf := scoreCandidateLine(t.rawLine, low, qLower, terms)
 		if matched == 0 {
+			sumDocLen += int64(max(1, len(t.rawLine)/6))
 			continue
 		}
-		exact := strings.Contains(low, qLower)
+		sumDocLen += int64(docLen)
 		snippet := extractBestSnippet(t.snippetSource, terms, 600)
 		hits = append(hits, searchHit{
 			matchedTerms: matched,
 			exactPhrase:  exact,
 			tsUnixNano:   t.tsUnixNano,
 			lineNo:       t.lineNo,
+			docLen:       docLen,
+			tf:           tf,
 			formatted: fmt.Sprintf("[score=%d session=%s turn=%d role=%s file=archive.jsonl:L%d] %s\n",
 				matched, sess, t.lineNo, t.role, t.lineNo, snippet),
 		})
 	}
 
 	for _, entry := range tools {
-		hits = append(hits, scanTextLines(sess, entry.key.ref, "tool_"+entry.key.ref+".txt", entry.content, entry.tsUnixNano, qLower, terms)...)
+		toolHits, nDocs, nLen := scanTextLines(sess, entry.key.ref, "tool_"+entry.key.ref+".txt", entry.content, entry.tsUnixNano, qLower, terms)
+		hits = append(hits, toolHits...)
+		totalDocs += nDocs
+		sumDocLen += nLen
 	}
-	return hits, true
+	return hits, totalDocs, sumDocLen, true
 }
 
-func scanTextLines(sess, refID, fileName, content string, tsNano int64, qLower string, terms []string) []searchHit {
+func scanTextLines(sess, refID, fileName, content string, tsNano int64, qLower string, terms []string) ([]searchHit, int, int64) {
 	if content == "" {
-		return nil
+		return nil, 0, 0
 	}
 	fullLower := strings.ToLower(content)
 	anyMatch := false
@@ -790,12 +985,14 @@ func scanTextLines(sess, refID, fileName, content string, tsNano int64, qLower s
 		}
 	}
 	if !anyMatch {
-		return nil
+		linesEst := strings.Count(content, "\n") + 1
+		return nil, linesEst, int64(max(linesEst, len(content)/6))
 	}
 
 	var hits []searchHit
 	pos := 0
 	lineNo := 0
+	var sumDocLen int64
 	for pos < len(content) {
 		lineNo++
 		nl := strings.IndexByte(content[pos:], '\n')
@@ -811,26 +1008,24 @@ func scanTextLines(sess, refID, fileName, content string, tsNano int64, qLower s
 			line = line[:len(line)-1]
 		}
 		low := strings.ToLower(line)
-		matched := 0
-		for _, term := range terms {
-			if strings.Contains(low, term) {
-				matched++
-			}
-		}
+		matched, exact, docLen, tf := scoreCandidateLine(line, low, qLower, terms)
 		if matched == 0 {
+			sumDocLen += int64(max(1, len(line)/6))
 			continue
 		}
-		exact := strings.Contains(low, qLower)
+		sumDocLen += int64(docLen)
 		hits = append(hits, searchHit{
 			matchedTerms: matched,
 			exactPhrase:  exact,
 			tsUnixNano:   tsNano,
 			lineNo:       lineNo,
+			docLen:       docLen,
+			tf:           tf,
 			formatted: fmt.Sprintf("[score=%d session=%s ref=%s file=%s:L%d] %s\n",
-				matched, sess, refID, fileName, lineNo, truncateUTF8(line, 600, "...")),
+				matched, sess, refID, fileName, lineNo, extractBestSnippet(line, terms, 600)),
 		})
 	}
-	return hits
+	return hits, lineNo, sumDocLen
 }
 
 func (s *Store) hotCacheBytes() int64 {
@@ -839,18 +1034,20 @@ func (s *Store) hotCacheBytes() int64 {
 	return s.hotBytes
 }
 
-func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchHit {
+func (s *Store) searchDiskSession(sess, qLower string, terms []string) ([]searchHit, int, int64) {
 	_, sessDir, _, err := s.sessionDir(sess, false)
 	if err != nil {
-		return nil
+		return nil, 0, 0
 	}
 	entries, err := os.ReadDir(sessDir)
 	if err != nil {
-		return nil
+		return nil, 0, 0
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	var hits []searchHit
+	totalDocs := 0
+	var sumDocLen int64
 	for _, e := range entries {
 		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
@@ -879,21 +1076,18 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 				break
 			}
 			lineNo++
+			totalDocs++
 			line := strings.TrimRight(string(rawLine), "\r\n")
 			low := strings.ToLower(line)
-			matched := 0
-			for _, t := range terms {
-				if strings.Contains(low, t) {
-					matched++
-				}
-			}
+			matched, exact, docLen, tf := scoreCandidateLine(line, low, qLower, terms)
 			if matched == 0 {
+				sumDocLen += int64(max(1, len(line)/6))
 				if readErr != nil {
 					break
 				}
 				continue
 			}
-			exact := strings.Contains(low, qLower)
+			sumDocLen += int64(docLen)
 			tsNano := fileTimeNano
 
 			var formatted string
@@ -922,7 +1116,7 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 			} else {
 				refID := strings.TrimSuffix(strings.TrimPrefix(name, "tool_"), ".txt")
 				formatted = fmt.Sprintf("[score=%d session=%s ref=%s file=%s:L%d] %s\n",
-					matched, sess, refID, name, lineNo, truncateUTF8(line, 600, "..."))
+					matched, sess, refID, name, lineNo, extractBestSnippet(line, terms, 600))
 			}
 
 			hits = append(hits, searchHit{
@@ -930,6 +1124,8 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 				exactPhrase:  exact,
 				tsUnixNano:   tsNano,
 				lineNo:       lineNo,
+				docLen:       docLen,
+				tf:           tf,
 				formatted:    formatted,
 			})
 			if readErr != nil {
@@ -938,7 +1134,7 @@ func (s *Store) searchDiskSession(sess, qLower string, terms []string) []searchH
 		}
 		_ = f.Close()
 	}
-	return hits
+	return hits, totalDocs, sumDocLen
 }
 
 func (s *Store) listSessions(only string) ([]string, error) {

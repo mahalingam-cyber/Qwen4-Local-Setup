@@ -16,7 +16,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import type { ProjectMemory, StatusResponse } from "./types";
+import type { ProjectMemory, StatusResponse, TraceSummary } from "./types";
 
 type TabId = "telemetry" | "controls" | "logs" | "memories";
 interface HistPoint {
@@ -250,6 +250,7 @@ export default function App() {
 
   const [logs, setLogs] = useState<string[]>([]);
   const [memories, setMemories] = useState<ProjectMemory[]>([]);
+  const [traceSummary, setTraceSummary] = useState<TraceSummary | null>(null);
 
   const [prompt, setPrompt] = useState("Write a 1-line Go function to reverse a slice of ints.");
   const [pgOutput, setPgOutput] = useState("");
@@ -356,6 +357,27 @@ export default function App() {
       es?.close();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       stopFallback();
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    const loadTraces = async () => {
+      try {
+        const r = await fetch("/api/guard/traces?limit=100", { cache: "no-store" });
+        if (r.ok && !disposed) {
+          const d = (await r.json()) as { summary?: TraceSummary };
+          if (d.summary) setTraceSummary(d.summary);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    void loadTraces();
+    const id = window.setInterval(() => void loadTraces(), 5000);
+    return () => {
+      disposed = true;
+      clearInterval(id);
     };
   }, []);
 
@@ -620,7 +642,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v4.1.3
+                v5.0.0
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
@@ -716,6 +738,16 @@ export default function App() {
                 last {(g?.last_decode_tps || 0).toFixed(1)} · peak {(g?.peak_decode_tps || 0).toFixed(1)} · ttft{" "}
                 {(g?.last_ttft_ms || 0).toFixed(0)}ms
               </div>
+              {traceSummary && (
+                <div className="mono-num mt-1.5 flex flex-wrap gap-1.5 text-[10px]" style={{ color: "var(--muted)" }}>
+                  <span className="theme-surface px-1.5 py-0.5">
+                    p50/p95 {traceSummary.p50_ttft_ms.toFixed(0)}/{traceSummary.p95_ttft_ms.toFixed(0)}ms
+                  </span>
+                  <span className="theme-surface px-1.5 py-0.5">
+                    KV {(traceSummary.avg_kv_hit_ratio * 100).toFixed(0)}% · {traceSummary.total_turns} turns
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="theme-card p-4">

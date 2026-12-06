@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,19 @@ import (
 
 	"github.com/qwen4-local/qwen4ctl/internal/archive"
 )
+
+func TestMain(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "qwen4guard-test-*")
+	if err != nil {
+		os.Exit(1)
+	}
+	_ = os.Setenv("QWEN4_TRACE_DIR", filepath.Join(tmp, "traces"))
+	_ = os.Setenv("QWEN4_SLOT_DIR", filepath.Join(tmp, "slots"))
+	_ = os.Setenv("QWEN4_ARCHIVE_DIR", filepath.Join(tmp, "archive"))
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
+}
 
 type mockUpstream struct {
 	mu       sync.Mutex

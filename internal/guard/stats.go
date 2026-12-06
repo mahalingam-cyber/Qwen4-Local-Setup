@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"github.com/qwen4-local/qwen4ctl/internal/telemetry"
 )
 
 const maxGuardEvents = 50
@@ -52,6 +53,7 @@ type Stats struct {
 	prevPromptSecTotal    float64
 	lastIntervalPredTPS   float64
 	lastIntervalPromptTPS float64
+	childPort             int
 
 	teleMu       sync.RWMutex
 	gpu          GPUStatus
@@ -153,6 +155,26 @@ func (s *Stats) GetActiveModel() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.activeModel
+}
+
+// SetChildPort caches the active loaded child llama-server port.
+func (s *Stats) SetChildPort(port int) {
+	if s == nil || port <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.childPort = port
+	s.mu.Unlock()
+}
+
+// GetChildPort returns the last observed loaded child llama-server port.
+func (s *Stats) GetChildPort() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.childPort
 }
 
 // SetConfig updates guard_enabled and/or compact_at (clamped to 16000..60000).
@@ -767,6 +789,9 @@ func (g *Guard) queryRouterModels(ctx context.Context) ([]ModelStatus, int) {
 			}
 		}
 	}
+	if childPort > 0 && g.Stats != nil {
+		g.Stats.SetChildPort(childPort)
+	}
 	return out, childPort
 }
 
@@ -905,6 +930,46 @@ func (g *Guard) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"lines": lines})
+}
+
+func (g *Guard) handleTraces(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	limit := 100
+	if q := strings.TrimSpace(r.URL.Query().Get("limit")); q != "" {
+		if v, err := strconv.Atoi(q); err == nil {
+			if v < 1 {
+				v = 1
+			}
+			if v > telemetry.MaxQueryLimit {
+				v = telemetry.MaxQueryLimit
+			}
+			limit = v
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if g.Traces == nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"summary": telemetry.Summary{},
+			"traces":  []telemetry.TraceRecord{},
+		})
+		return
+	}
+	summary, traces, err := g.Traces.Query(limit)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		return
+	}
+	if traces == nil {
+		traces = []telemetry.TraceRecord{}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"summary": summary,
+		"traces":  traces,
+	})
 }
 
 func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {

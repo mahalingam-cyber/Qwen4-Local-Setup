@@ -14,6 +14,7 @@ import (
 
 	"github.com/qwen4-local/qwen4ctl/internal/archive"
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
+	"github.com/qwen4-local/qwen4ctl/internal/telemetry"
 )
 
 func TestStats_RingBufferCappedAt50(t *testing.T) {
@@ -449,5 +450,62 @@ func TestGuard_CumulativeAndDeltaTPSTelemetry(t *testing.T) {
 	lm2 := g.queryLlamaMetrics(context.Background(), 0)
 	if !lm2.Available || lm2.PredictedTPS != 50 || lm2.PromptTPS != 1500 {
 		t.Fatalf("scrape 2 expected delta (50, 1500), got %+v", lm2)
+	}
+}
+
+func TestGuard_TracesEndpointAndUsageCapture(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":42,\"prompt_tokens_details\":{\"cached_tokens\":950}},\"timings\":{\"cache_n\":950,\"prompt_n\":50,\"predicted_n\":42,\"predicted_per_second\":39.5}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetTraces(telemetry.NewStore(t.TempDir()))
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+
+	resp, err := http.Get(gs.URL + "/api/guard/traces?limit=50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/guard/traces status=%d", resp.StatusCode)
+	}
+	var out struct {
+		Summary telemetry.Summary       `json:"summary"`
+		Traces  []telemetry.TraceRecord `json:"traces"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Summary.TotalTurns != 1 || len(out.Traces) != 1 {
+		t.Fatalf("expected 1 trace, got summary=%+v len=%d", out.Summary, len(out.Traces))
+	}
+	tr := out.Traces[0]
+	if tr.PromptTokensActual != 1000 || tr.TokensCached != 950 || tr.CompletionTokens != 42 || tr.KVHitRatio < 0.94 || tr.DecodeTPS != 39.5 {
+		t.Fatalf("unexpected trace fields: %+v", tr)
 	}
 }

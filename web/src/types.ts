@@ -82,3 +82,11 @@ export interface ProjectMemory {
   updated_at: string;
   size_bytes?: number;
 }
+
+export interface TraceSummary {
+  total_turns: number;
+  p50_ttft_ms: number;
+  p95_ttft_ms: number;
+  avg_kv_hit_ratio: number;
+  avg_decode_tps: number;
+}

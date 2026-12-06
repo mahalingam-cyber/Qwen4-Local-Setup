@@ -94,6 +94,9 @@ func BuildModelsINI(cfg config.Config, mmproj string) (string, []string) {
 		b.WriteString("cache-prompt = false\n")
 	}
 	fmt.Fprintf(&b, "cache-ram = %d\n", cfg.CacheRAMMiB)
+	if cfg.SlotSaveDir != "" {
+		fmt.Fprintf(&b, "slot-save-path = %s\n", cfg.SlotSaveDir)
+	}
 	if !cfg.ContBatching {
 		b.WriteString("no-cont-batching = true\n")
 	}
@@ -176,6 +179,12 @@ func GeneratePreset(cfg *config.Config) ([]string, error) {
 	}
 	mmproj := hardware.ResolveMMProj(cfg)
 	content, extras := BuildModelsINI(*cfg, mmproj)
+	if cfg.SlotSaveDir != "" {
+		if err := os.MkdirAll(cfg.SlotSaveDir, 0o700); err != nil {
+			return nil, err
+		}
+		_ = os.Chmod(cfg.SlotSaveDir, 0o700)
+	}
 	if err := os.MkdirAll(filepath.Dir(cfg.PresetFile), 0o755); err != nil {
 		return nil, err
 	}

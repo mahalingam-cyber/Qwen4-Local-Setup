@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 const selfHealPrompt = "Your previous tool_call had invalid JSON arguments. Re-emit ONLY the valid tool call with strict valid JSON."
@@ -49,10 +50,18 @@ func hasInvalidToolCallJSON(respBytes []byte) bool {
 	return false
 }
 
-func (g *Guard) handleNonStreamingWithSelfHeal(w http.ResponseWriter, r *http.Request, reqBody map[string]any, rawReq []byte) {
+func (g *Guard) handleNonStreamingWithSelfHeal(w http.ResponseWriter, r *http.Request, reqBody map[string]any, rawReq []byte, meta *turnTelemetry) {
+	defer func() {
+		if meta != nil {
+			g.recordTurnTelemetry(meta)
+		}
+	}()
 	target := strings.TrimRight(g.UpstreamURL.String(), "/") + r.URL.RequestURI()
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(rawReq))
 	if err != nil {
+		if meta != nil {
+			meta.StatusCode = http.StatusBadGateway
+		}
 		g.writeBadGateway(w, err)
 		return
 	}
@@ -62,15 +71,24 @@ func (g *Guard) handleNonStreamingWithSelfHeal(w http.ResponseWriter, r *http.Re
 	resp, err := g.Client.Do(upReq)
 	if err != nil {
 		if r.Context().Err() != nil {
+			if meta != nil {
+				meta.Aborted = true
+			}
 			return
+		}
+		if meta != nil {
+			meta.StatusCode = http.StatusBadGateway
 		}
 		g.writeBadGateway(w, err)
 		return
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxChatBodyBytes))
 	if err != nil {
+		if meta != nil {
+			meta.StatusCode = http.StatusBadGateway
+		}
 		g.writeBadGateway(w, err)
 		return
 	}
@@ -84,8 +102,21 @@ func (g *Guard) handleNonStreamingWithSelfHeal(w http.ResponseWriter, r *http.Re
 			respBytes = healed
 		}
 	}
-	if resp.StatusCode == http.StatusOK && bytes.Contains(respBytes, []byte(`"prompt_tokens"`)) {
-		g.recordUsagePromptTokens(respBytes)
+	if resp.StatusCode == http.StatusOK {
+		if meta != nil {
+			pt, _ := meta.ingestPayload(respBytes)
+			if g.Stats != nil && pt > 0 {
+				g.Stats.SetLastPromptTokens(pt)
+			}
+		} else if bytes.Contains(respBytes, []byte(`"prompt_tokens"`)) {
+			g.recordUsagePromptTokens(respBytes)
+		}
+	}
+	if meta != nil {
+		meta.StatusCode = resp.StatusCode
+		if meta.TTFTMs == 0 && !meta.ReqStart.IsZero() {
+			meta.TTFTMs = float64(time.Since(meta.ReqStart).Microseconds()) / 1000.0
+		}
 	}
 
 	copyHeaders(w.Header(), resp.Header)

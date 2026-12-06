@@ -248,3 +248,37 @@ func TestStore_HotCacheSpeedColdDiskLossless35KAndEviction(t *testing.T) {
 		t.Fatalf("expected cold-disk recall on >4 MiB line, got err=%v res=%q", err, gotHuge)
 	}
 }
+
+func TestStore_BM25AndCodeTokenizerCamelSnake(t *testing.T) {
+	toks := tokenizeCode("VerifyJWTToken")
+	want := []string{"verify", "jwt", "token", "verifyjwttoken"}
+	if len(toks) != len(want) {
+		t.Fatalf("tokenizeCode(VerifyJWTToken) = %v, want %v", toks, want)
+	}
+	for i := range want {
+		if toks[i] != want[i] {
+			t.Fatalf("tokenizeCode(VerifyJWTToken)[%d] = %q, want %q", i, toks[i], want[i])
+		}
+	}
+
+	st := NewStore(t.TempDir())
+	code := "package auth\n// unrelated line\nfunc VerifyJWTToken(tok string) bool { return len(tok) > 0 }\n"
+	if _, _, err := st.SaveToolOutput("sess_bm25", code); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []string{"jwt token", "verify_jwt"} {
+		t0 := time.Now()
+		got, err := st.Recall("", q, "sess_bm25", 12000)
+		elapsed := time.Since(t0)
+		if err != nil {
+			t.Fatalf("Recall(%q) failed: %v", q, err)
+		}
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("Recall(%q) exceeded 50ms: %v", q, elapsed)
+		}
+		if !strings.Contains(got, "VerifyJWTToken") {
+			t.Fatalf("Recall(%q) did not match VerifyJWTToken:\n%s", q, got)
+		}
+	}
+}

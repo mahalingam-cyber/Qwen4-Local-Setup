@@ -18,9 +18,10 @@ type Config struct {
 	ModelsGuffDir string
 	Model         string
 	ModelName     string
-	BenchLogDir   string
-	RouterDir     string
-	PresetFile    string
+	BenchLogDir    string
+	RouterDir      string
+	PresetFile     string
+	SlotSaveDir    string
 	RouterAutoload bool
 
 	Host           string
@@ -124,6 +125,7 @@ func DefaultConfig() Config {
 		BenchLogDir:    envStr("BENCH_LOG_DIR", filepath.Join(home, ".cache", "qwen4-bench")),
 		RouterDir:      routerDir,
 		PresetFile:     envStr("PRESET_FILE", filepath.Join(routerDir, "models.ini")),
+		SlotSaveDir:    envStr("QWEN4_SLOT_DIR", filepath.Join(home, ".cache", "qwen4-slots")),
 		RouterAutoload: envBool("ROUTER_AUTOLOAD", true),
 
 		Host:           envStr("HOST", "127.0.0.1"),

@@ -1,7 +1,7 @@
 BINARY := qwen4ctl
 PKG := ./cmd/qwen4ctl
 
-.PHONY: all build ui test vet clean
+.PHONY: all build ui test vet eval clean
 
 all: vet test build
 
@@ -18,6 +18,9 @@ test:
 
 vet:
 	go vet ./...
+
+eval: build
+	./$(BINARY) eval --suite fast
 
 clean:
 	rm -f $(BINARY)
