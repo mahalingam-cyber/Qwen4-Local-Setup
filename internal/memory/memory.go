@@ -107,9 +107,10 @@ func (s *Store) Save(projectID, summary string) error {
 	if s == nil || projectID == "" || strings.TrimSpace(summary) == "" {
 		return nil
 	}
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err
 	}
+	_ = os.Chmod(s.Dir, 0o700)
 	key := ProjectKey(projectID)
 	rec := ProjectMemory{
 		Key:       key,
@@ -121,7 +122,7 @@ func (s *Store) Save(projectID, summary string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.Dir, key+".json"), raw, 0o644)
+	return os.WriteFile(filepath.Join(s.Dir, key+".json"), raw, 0o600)
 }
 
 // LoadFresh returns the saved ProjectMemory if it exists and is newer than maxAge.

@@ -36,6 +36,21 @@ func TestStoreSaveLoadListClear(t *testing.T) {
 	if err := st.Save("/home/dev/repo-a", "Refactored guard proxy and added tests."); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat dir failed: %v", err)
+	}
+	if mode := dirInfo.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("expected dir mode 0700, got %o", mode)
+	}
+	memFile := filepath.Join(dir, ProjectKey("/home/dev/repo-a")+".json")
+	fileInfo, err := os.Stat(memFile)
+	if err != nil {
+		t.Fatalf("Stat memory file failed: %v", err)
+	}
+	if mode := fileInfo.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("expected file mode 0600, got %o", mode)
+	}
 	if err := st.Save("/home/dev/repo-b", "Fixed CUDA arch detection."); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}

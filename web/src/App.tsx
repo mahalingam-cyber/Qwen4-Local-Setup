@@ -620,7 +620,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v4.1.2
+                v4.1.3
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"

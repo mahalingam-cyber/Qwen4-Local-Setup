@@ -2,10 +2,10 @@
 
 # Qwen4-Local-Setup
 
-**v4.1 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 100K Context, Append-Only KV-Cache + Instant Epoch Masking (`< 20 ms`), 1-URL Unified MCP Hub (`:4026/mcp`), Self-Healing Guard Proxy & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
+**v4.1.3 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 100K Context, Append-Only KV-Cache + Instant Epoch Masking (`< 20 ms`), 1-URL Unified MCP Hub (`:4026/mcp`), Self-Healing Guard Proxy & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
 
-[![v4.1 Pure Go](https://img.shields.io/badge/v4.1-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
-[![Decode: 37.8–39.5 tok/s](https://img.shields.io/badge/Decode-37.8--39.5%20tok%2Fs-brightgreen.svg)](#verified-benchmarks)
+[![v4.1.3 Pure Go](https://img.shields.io/badge/v4.1.3-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
+[![Decode: 36.2–39.7 tok/s](https://img.shields.io/badge/Decode-36.2--39.7%20tok%2Fs-brightgreen.svg)](#verified-benchmarks)
 [![Context: 100K](https://img.shields.io/badge/Context-100K-blue.svg)](#verified-benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CUDA: sm_120 / native](https://img.shields.io/badge/CUDA-sm__120%20%7C%20native-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
@@ -14,10 +14,10 @@
 
 ---
 
-## Key Highlights (v4.1 Pure Go)
+## Key Highlights (v4.1.3 Pure Go)
 
 - **100% Pure Go Single Binary (`qwen4ctl`):** Built exclusively with the Go 1.22+ standard library (`go.mod` has zero external dependencies). The dashboard is embedded via `//go:embed`, so `go build` needs **no Node.js**.
-- **35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`37.8–39.5 tok/s`** decode (median `38.49`, peak `39.48`) using NVMe SSD lazy Engram (`mmap`) + dynamic VRAM MoE caching.
+- **35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`36.2–39.7 tok/s`** streaming SSE chunk throughput (mean `37.92`, median `37.71`, peak `39.73`) using NVMe SSD lazy Engram (`mmap`) + dynamic VRAM MoE caching.
 - **100K Context:** `CTX=100000` default with `q8_0`/`q4_0` KV cache and unified KV.
 - **Append-Only KV Preservation + Instant Two-Stage Epoch Masking (`< 20 ms`):** Below `COMPACT_AT=30000`, historical `role:"tool"` messages and `messages[0]` are **never mutated**, keeping `llama-server`'s KV prefix cache warm across normal turns (and Turn-1 restored project memory is appended to the end of the Turn-1 user message). At `>= 30000` tokens:
   - **Stage A (Observation Masking):** Offloads old `role:"tool"` outputs (`> 4,000` chars, `> 2` messages old) verbatim to `~/.cache/qwen4-archive/<session_id>/tool_<id>.txt` and masks inline payloads to compact `recall_archive` pointer stubs while preserving the full reasoning/action chain.
@@ -66,12 +66,12 @@ All measurements below were recorded on the **8 GB RTX 5050 Laptop (`sm_120`) + 
 
 ### Throughput & Latency at 100K Context (`./qwen4ctl api-bench`)
 
-| Run | Context | Prompt | TTFT | PP | TG (tok/s) | VRAM Used | Source |
+| Run | Context | Prompt | TTFT | PP (est. tok/s) | TG (SSE chunks/s) | VRAM Used | Source |
 |---|---:|---:|---:|---:|---|---:|---|
-| **v4.0 Post-Reboot (`vm.swappiness=10`)** | 100K | 4K | **0.16s–0.18s** (warm) | 21,153–23,926 | **38.49 median / 39.48 peak** | **7,037 MiB** | [`api_bench_20261205_224004.csv`](benchmarks/api_bench_20261205_224004.csv) |
-| **v4.0 AC-Power** | 100K | 4K | **0.16s** (warm prefix) | 18,974–23,478 | **36.92–39.73** (median `36.92`) | **6,933 MiB** | [`api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
+| **v4.0 Post-Reboot (`vm.swappiness=10`)** | 100K | 4K | **0.16s–0.18s** (warm) | 21,153–23,926 | **36.58–39.48** (median `38.49`, mean `38.07`, peak `39.48`) | **7,037 MiB** | [`api_bench_20261205_224004.csv`](benchmarks/api_bench_20261205_224004.csv) |
+| **v4.0 AC-Power** | 100K | 4K | **0.16s–0.20s** (warm) | 18,974–23,478 | **36.18–39.73** (median `36.92`, mean `37.77`, peak `39.73`) | **6,933 MiB** | [`api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
 
-Across all 10 measured runs: **mean `37.81 tok/s`**, median `38.49`, peak `39.48`, warm TTFT `0.16s`.
+Across all 10 measured runs: **mean `37.92 tok/s`**, median `37.71`, range `36.18–39.73`, warm-prefix TTFT `0.16s–0.20s`. Note: `./qwen4ctl api-bench` measures streaming SSE chunk throughput (`(chunks - 1) / decode_s`) over a warm-prefix 4K prompt after 1 warm-up run.
 
 ### Historical (v2.0 AC, 65K context)
 
@@ -111,7 +111,7 @@ All Go packages (`internal/archive`, `internal/hardware`, `internal/preset`, `in
 
 | Tier | Hardware | Recommended Quant & Env Overrides | Notes |
 |---|---|---|---|
-| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3450` (auto-clamped `>=512 MiB` free)<br>`CTX=100000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **37.8–39.5 tok/s** decode at 100K. |
+| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3450` (auto-clamped `>=512 MiB` free)<br>`CTX=100000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **36.2–39.7 tok/s** streaming SSE throughput at 100K. |
 | **Mid-Range** | **12–16 GB VRAM**<br>**32 GB RAM** + NVMe SSD | `UD-IQ3_XXS`, `UD-Q3_K_XL`, or `UD-IQ4_XS`<br>`MOE_CACHE_MIB=8000`–`11000`<br>`CTX=100000`–`131072` | Higher VRAM MoE cache hit rate and larger context headroom. |
 | **High-End** | **24 GB+ VRAM**<br>**32–64 GB RAM** | `UD-Q4_K_XL`<br>`MOE_CACHE_MIB=14000+` (or `CPU_MOE=0` when full model fits in VRAM) | Near-full or full GPU-resident MoE execution. |
 
@@ -128,7 +128,7 @@ cd Qwen4-Local-Setup
 # 1. Build the single Go binary (qwen4ctl) — no Node.js required
 make build
 
-# 2. Install build deps & compile mainline llama.cpp into ~/llama.cpp-qwen4
+# 2. Install build deps & compile llama.cpp (pinned to LLAMA_REF=fac2b15; set LLAMA_REF=master for tip) into ~/llama.cpp-qwen4
 ./qwen4ctl install
 
 # 3. Download Qwen4-35B-A3B UD-IQ3_XXS (~28.7 GB) to ~/models/Qwen4-35B-A3B-UD-IQ3_XXS

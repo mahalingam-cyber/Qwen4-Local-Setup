@@ -150,6 +150,24 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 	if int(ctk["thinking_budget_tokens"].(float64)) != 2048 {
 		t.Fatalf("expected 2048 budget, got %v", ctk["thinking_budget_tokens"])
 	}
+
+	// Small explicit max_tokens / max_completion_tokens must NOT be inflated to 512
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":                 "Qwen 4 - 35B",
+		"max_tokens":            16,
+		"max_completion_tokens": 1,
+		"messages":              []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	reqSmall := m.captured[3]
+	if got := int(reqSmall["max_tokens"].(float64)); got != 16 {
+		t.Fatalf("expected max_tokens=16 preserved, got %d", got)
+	}
+	if got := int(reqSmall["max_completion_tokens"].(float64)); got != 1 {
+		t.Fatalf("expected max_completion_tokens=1 preserved, got %d", got)
+	}
 }
 
 func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {

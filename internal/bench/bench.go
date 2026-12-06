@@ -342,20 +342,51 @@ func APIBench(cfg config.Config, promptTokens, maxTokens, reps int) error {
 	return nil
 }
 
-// Install clones/updates mainline llama.cpp and builds llama-server, llama-bench, and llama-cli.
+const DefaultLlamaRef = "fac2b15"
+
+// Install clones/updates llama.cpp at LLAMA_REF (default fac2b15; set LLAMA_REF=master for tip) and builds llama-server, llama-bench, and llama-cli.
 func Install(cfg config.Config) error {
 	nvcc, err := findNVCC()
 	if err != nil {
 		return err
 	}
 	cudaRoot := filepath.Dir(filepath.Dir(nvcc))
+	llamaRef := strings.TrimSpace(os.Getenv("LLAMA_REF"))
+	if llamaRef == "" {
+		llamaRef = DefaultLlamaRef
+	}
+	fmt.Printf("[install] targeting llama.cpp ref %s\n", llamaRef)
+
 	if _, err := os.Stat(filepath.Join(cfg.LlamaRoot, ".git")); err == nil {
-		if err := runStream("git", "-C", cfg.LlamaRoot, "pull", "--ff-only", "origin", "master"); err != nil {
-			return err
+		if llamaRef == "master" || llamaRef == "main" {
+			if err := runStream("git", "-C", cfg.LlamaRoot, "fetch", "--depth", "1", "origin", llamaRef); err != nil {
+				return err
+			}
+			if err := runStream("git", "-C", cfg.LlamaRoot, "checkout", "FETCH_HEAD"); err != nil {
+				return err
+			}
+		} else {
+			if exec.Command("git", "-C", cfg.LlamaRoot, "rev-parse", "--verify", llamaRef+"^{commit}").Run() != nil {
+				if err := runStream("git", "-C", cfg.LlamaRoot, "fetch", "--tags", "origin"); err != nil {
+					return err
+				}
+			}
+			if err := runStream("git", "-C", cfg.LlamaRoot, "checkout", llamaRef); err != nil {
+				return err
+			}
 		}
 	} else {
-		if err := runStream("git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", cfg.LlamaRoot); err != nil {
-			return err
+		if llamaRef == "master" || llamaRef == "main" {
+			if err := runStream("git", "clone", "--depth", "1", "--branch", llamaRef, "https://github.com/ggml-org/llama.cpp.git", cfg.LlamaRoot); err != nil {
+				return err
+			}
+		} else {
+			if err := runStream("git", "clone", "--filter=blob:none", "https://github.com/ggml-org/llama.cpp.git", cfg.LlamaRoot); err != nil {
+				return err
+			}
+			if err := runStream("git", "-C", cfg.LlamaRoot, "checkout", llamaRef); err != nil {
+				return err
+			}
 		}
 	}
 	cmakeArgs := []string{

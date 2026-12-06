@@ -1086,9 +1086,6 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 				if n > avail {
 					n = avail
 				}
-				if n < 512 {
-					n = 512
-				}
 				body[k] = n
 			}
 		}

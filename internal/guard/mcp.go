@@ -196,7 +196,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "4.1.2",
+				"version": "4.1.3",
 			},
 		}, nil)
 	case "tools/list":
