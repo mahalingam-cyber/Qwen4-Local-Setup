@@ -439,7 +439,7 @@ func TestGuard_CumulativeAndDeltaTPSTelemetry(t *testing.T) {
 	}))
 	defer childSrv.Close()
 
-	g, err := New(childSrv.URL, 100000, 30000)
+	g, err := New(childSrv.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestGuard_TracesEndpointAndUsageCapture(t *testing.T) {
 	}))
 	defer up.Close()
 
-	g, err := New(up.URL, 100000, 30000)
+	g, err := New(up.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +540,7 @@ func TestStats_IdleZeroLiveTPSAndPromptTokens(t *testing.T) {
 	}))
 	defer routerSrv.Close()
 
-	g, err := New(routerSrv.URL, 100000, 30000)
+	g, err := New(routerSrv.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,6 +572,9 @@ func TestStats_IdleZeroLiveTPSAndPromptTokens(t *testing.T) {
 	}
 	if sr.Guard.LastPromptTokens != 12345 || sr.Guard.LastDecodeTPS != 31.1 {
 		t.Fatalf("expected historical Last* preserved, got prompt=%d tps=%v", sr.Guard.LastPromptTokens, sr.Guard.LastDecodeTPS)
+	}
+	if sr.Guard.Ctx != 70000 {
+		t.Fatalf("expected ctx=70000, got %d", sr.Guard.Ctx)
 	}
 	if sr.Power.ModeKey == "" || sr.Power.ModeLabel == "" {
 		t.Fatalf("expected non-empty power info, got %+v", sr.Power)
@@ -628,7 +631,7 @@ func TestGuard_ResetStatsEndpoint(t *testing.T) {
 	_, up := newMockUpstream()
 	defer up.Close()
 
-	g, err := New(up.URL, 100000, 30000)
+	g, err := New(up.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}

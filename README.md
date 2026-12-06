@@ -2,11 +2,11 @@
 
 # Qwen4-Local-Setup
 
-**v5.0.0 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 100K Context, Append-Only KV-Cache + Sticky Epoch Compaction (`< 20 ms`), Cross-Restart Slot Persistence, BM25 Lossless Archive, 1-URL Unified MCP Hub (`:4026/mcp`), Per-Turn JSONL Traces, Automated Eval Scorecard & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
+**v5.1.2 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 70K Context, Append-Only KV-Cache + Sticky Epoch Compaction (`< 20 ms`), Cross-Restart Slot Persistence, BM25 Lossless Archive, 1-URL Unified MCP Hub (`:4026/mcp`), Per-Turn JSONL Traces, Automated Eval Scorecard & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
 
-[![v5.0.0 Pure Go](https://img.shields.io/badge/v5.0.0-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
-[![Decode: 36.2–39.7 tok/s](https://img.shields.io/badge/Decode-36.2--39.7%20tok%2Fs-brightgreen.svg)](BENCHMARKS.md)
-[![Context: 100K](https://img.shields.io/badge/Context-100K-blue.svg)](BENCHMARKS.md)
+[![v5.1.2 Pure Go](https://img.shields.io/badge/v5.1.2-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
+[![Decode: 37.6–38.5 tok/s](https://img.shields.io/badge/Decode-37.6--38.5%20tok%2Fs-brightgreen.svg)](BENCHMARKS.md)
+[![Context: 70K](https://img.shields.io/badge/Context-70K-blue.svg)](BENCHMARKS.md)
 [![CI](https://img.shields.io/badge/CI-go%20vet%20%2B%20race%20test-success.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -71,7 +71,7 @@ flowchart LR
 
 | Tier | Hardware | Recommended Quant & Env Overrides | Notes |
 |---|---|---|---|
-| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3600` (auto-clamped `>=512 MiB` free)<br>`CTX=100000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **36.2–39.7 tok/s** streaming SSE throughput at 100K. |
+| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3600` (auto-clamped `>=512 MiB` free)<br>`CTX=70000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **37.60 tok/s** median (`38.52` peak) at 70K with `moe-cache-mib = 3600` (`7,317 / 8,151 MiB` VRAM). |
 | **Mid-Range** | **12–16 GB VRAM**<br>**32 GB RAM** + NVMe SSD | `UD-IQ3_XXS`, `UD-Q3_K_XL`, or `UD-IQ4_XS`<br>`MOE_CACHE_MIB=8000`–`11000`<br>`CTX=100000`–`131072` | Higher VRAM MoE cache hit rate and larger context headroom. |
 | **High-End** | **24 GB+ VRAM**<br>**32–64 GB RAM** | `UD-Q4_K_XL`<br>`MOE_CACHE_MIB=14000+` (or `CPU_MOE=0` when full model fits in VRAM) | Near-full or full GPU-resident MoE execution. |
 
@@ -132,7 +132,7 @@ make build
 - `POST http://127.0.0.1:4026/mcp` — Unified MCP Hub JSON-RPC 2.0 (`get_runtime_health`, `recall_archive`, plus proxied `repo_map`, `search_symbols`, `get_slice`, with `<tool_data>` isolation)
 
 **Key Env Vars:**
-- `CTX` (default `100000`), `COMPACT_AT` / `GUARD_COMPACT_AT` (default `30000`)
+- `CTX` (default `70000`), `COMPACT_AT` / `GUARD_COMPACT_AT` (default `30000`)
 - `QWEN4_ARCHIVE_DIR` (`~/.cache/qwen4-archive`), `QWEN4_SLOT_DIR` (`~/.cache/qwen4-slots`), `QWEN4_TRACE_DIR` (`~/.cache/qwen4-traces`)
 - `QWEN4_CODE_INDEX_MCP` (`http://127.0.0.1:4028/mcp`)
 - `MOE_CACHE_MIB` (`3600`), `MOE_CACHE_CPU_SHARE` (`0.98`), `LLAMA_REF` (`2ed8d09`)

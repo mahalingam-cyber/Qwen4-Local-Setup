@@ -11,6 +11,9 @@ import (
 
 func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("CTX", "")
+	t.Setenv("GUARD_CTX", "")
+	t.Setenv("MOE_CACHE_MIB", "")
 	cfg := config.DefaultConfig()
 	cfg.Model = filepath.Join(tmp, "Qwen4.gguf")
 	cfg.ModelsGuffDir = filepath.Join(tmp, "empty-guff")
@@ -23,7 +26,7 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 	for _, want := range []string{
 		"[Qwen 4 - 35B]",
 		"load-on-startup = true",
-		"ctx-size = 100000",
+		"ctx-size = 70000",
 		"ctx-checkpoints = 2",
 		"moe-cache-mib = 3600",
 		"moe-cache-cpu-share = 0.98",

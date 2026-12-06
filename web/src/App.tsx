@@ -676,7 +676,7 @@ export default function App() {
   const vPct = (vUsed / vTotal) * 100;
   const pLim = gpu?.power_limit_w && gpu.power_limit_w > 0 ? gpu.power_limit_w : 55;
   const tempC = gpu?.temp_c || 0;
-  const ctxLimit = g?.ctx && g.ctx > 0 ? g.ctx : 100000;
+  const ctxLimit = g?.ctx && g.ctx > 0 ? g.ctx : 70000;
   const modelMap = Object.fromEntries((status?.models || []).map((m) => [m.id, m.status]));
   const events = (g?.events || []).filter((e) => evFilter === "all" || e.type === evFilter).slice().reverse();
 
@@ -698,7 +698,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v5.1.1
+                v5.1.2
               </span>
               <span
                 className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide"

@@ -35,6 +35,7 @@ type Stats struct {
 	guardEnabled      bool
 	activeModel       string
 	compactAt          int
+	ctx                int
 	lastPromptTokens   int
 	activeRequests     int
 	activePhase        string
@@ -115,6 +116,7 @@ func NewStats(activeModel string, compactAt int) *Stats {
 		guardEnabled: true,
 		activeModel:  activeModel,
 		compactAt:    clampCompactAt(compactAt),
+		ctx:          70000,
 		activePhase:  "idle",
 		events:       make([]GuardEvent, 0, maxGuardEvents),
 		prevPerCore:  make(map[int]cpuSample),
@@ -123,6 +125,16 @@ func NewStats(activeModel string, compactAt int) *Stats {
 	s.sampleTelemetry(context.Background())
 	go s.runTelemetrySampler()
 	return s
+}
+
+// SetCtx updates the configured context window limit reported in StatsSnapshot.
+func (s *Stats) SetCtx(ctx int) {
+	if s == nil || ctx <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
 }
 
 func clampCompactAt(v int) int {
@@ -444,6 +456,7 @@ func (s *Stats) snapshotLocked() StatsSnapshot {
 		GuardEnabled:       s.guardEnabled,
 		ActiveModel:        s.activeModel,
 		CompactAt:          s.compactAt,
+		Ctx:                s.ctx,
 		ActiveRequests:     s.activeRequests,
 		ActivePhase:        phase,
 		ActivePromptTokens: activeTokens,
@@ -1218,6 +1231,7 @@ func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := g.Stats.SetConfig(req.GuardEnabled, req.CompactAt)
+	snap.Ctx = g.CtxLimit
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snap)
 }

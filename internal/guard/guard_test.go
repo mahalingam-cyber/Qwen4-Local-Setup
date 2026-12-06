@@ -189,7 +189,7 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 	m, up := newMockUpstream()
 	defer up.Close()
 
-	g, _ := New(up.URL, 100000, 42000)
+	g, _ := New(up.URL, 70000, 42000)
 	g.Archive = archive.NewStore(t.TempDir())
 	defer g.Close()
 	gs := httptest.NewServer(g)
@@ -542,7 +542,7 @@ func TestGuard_ZeroLLMInstantCompaction35K(t *testing.T) {
 	m, up := newMockUpstream()
 	defer up.Close()
 
-	g, err := New(up.URL, 100000, 30000)
+	g, err := New(up.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +620,7 @@ func TestGuard_StickyEpochCompaction(t *testing.T) {
 	m, up := newMockUpstream()
 	defer up.Close()
 
-	g, err := New(up.URL, 100000, 30000)
+	g, err := New(up.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,7 +749,7 @@ func TestGuard_CSRFOriginHostAndContentTypeHardening(t *testing.T) {
 	_, up := newMockUpstream()
 	defer up.Close()
 
-	g, err := New(up.URL, 100000, 30000)
+	g, err := New(up.URL, 70000, 30000)
 	if err != nil {
 		t.Fatal(err)
 	}

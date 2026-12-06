@@ -9,10 +9,10 @@ All measurements below were recorded on the **8 GB NVIDIA GeForce RTX 5050 Lapto
 Running a 35B MoE (`UD-IQ3_XXS`) model on an 8 GB VRAM / single-channel DDR5 laptop hits two hard physical bottlenecks:
 
 1. **VRAM Budget (8,151 MiB total):**
-   - Dense attention/norms + CUDA compute buffers: `~2,650 MiB` (calibrated in `ClampMoECacheMiB` for `v5.1.1`)
-   - 100K unified KV cache (`q8_0` K / `q4_0` V, `ctx-checkpoints = 2`): `~1,010–1,497 MiB`
+   - Dense attention/norms + CUDA compute buffers: `~2,650 MiB` (calibrated in `ClampMoECacheMiB` for `v5.1.1+`)
+   - 70K unified KV cache (`q8_0` K / `q4_0` V, `ctx-checkpoints = 2`): `~755 MiB`
    - Required stability headroom: `>= 512 MiB` (`ClampMoECacheMiB`)
-   - Remaining VRAM for hot MoE experts: `~3,492–3,600 MiB` (`MOE_CACHE_MIB=3600`, `moe-cache-cpu-share = 0.98`; `7,729 / 8,151 MiB` live with `422 MiB` free at `3600 MiB`, or `~3,492–3,595 MiB` auto-clamped)
+   - Remaining VRAM for hot MoE experts: **`3,600 MiB`** (`MOE_CACHE_MIB=3600`, `moe-cache-cpu-share = 0.98`; `maxAllowed = 3,747 MiB` at `70K`, running live at **`7,317 / 8,151 MiB`** VRAM with `834 MiB` free)
 2. **Host Memory Bandwidth (Single-Channel DDR5-5600, `44.8 GB/s`) & Anti-Thrash Tuning (`v5.1.1`):**
    - Cold MoE expert misses must either stream over PCIe or execute on CPU AVX-512.
    - Because single-channel DDR5 caps sustained host reads at `44.8 GB/s`, the residual per-token latency floor for uncached active weights is **`t_rest = 22.83 ms/tok` → `43.8 tok/s` physical roofline ceiling**.
@@ -22,12 +22,13 @@ Running a 35B MoE (`UD-IQ3_XXS`) model on an 8 GB VRAM / single-channel DDR5 lap
 
 ---
 
-## Verified 100K Throughput & Latency (`./qwen4ctl api-bench`)
+## Verified 70K & 100K Throughput & Latency (`./qwen4ctl api-bench`)
 
 > **Methodology:** `./qwen4ctl api-bench` runs 1 warm-up turn followed by 5 measured 4K-prompt streaming turns and logs streaming SSE chunk throughput (`(chunks - 1) / decode_s`) alongside `nvidia-smi` telemetry.
 
 | Run | Context | Prompt | TTFT | PP (est. tok/s) | TG (SSE chunks/s) | VRAM Used | Source |
 |---|---:|---:|---:|---:|---|---:|---|
+| **`v5.1.2` (`70K`, `moe-cache=3600`, `zram` + PR `#33698`)** | **70K** | 4K | **0.16s** (warm) | — | **median `37.60`, peak `38.52`** | **7,317 MiB** | Live verified `v5.1.2` target |
 | **Post-Reboot (`vm.swappiness=10`)** | 100K | 4K | **0.16s–0.18s** (warm) | 21,153–23,926 | **36.58–39.48** (median `38.49`, mean `38.07`, peak `39.48`) | **7,037 MiB** | [`benchmarks/api_bench_20261205_224004.csv`](benchmarks/api_bench_20261205_224004.csv) |
 | **AC-Power Baseline** | 100K | 4K | **0.16s–0.20s** (warm) | 18,974–23,478 | **36.18–39.73** (median `36.92`, mean `37.77`, peak `39.73`) | **6,933 MiB** | [`benchmarks/api_bench_20261205_203554.csv`](benchmarks/api_bench_20261205_203554.csv) |
 
@@ -69,4 +70,4 @@ See [`benchmarks/moe-cache-tune.md`](benchmarks/moe-cache-tune.md) for the full 
 | `DRY_MULTIPLIER=0.5` | Penalize repetitive loops | Causes 3-bit (`UD-IQ3_XXS`) token corruption—dropping `'0'`, `'.'`, and `';'` in code | `DRY_MULTIPLIER=0.0`, replaced by `min_p=0.05` + 3-strike loop breaker |
 | `UBATCH=256` | Smaller physical micro-batch | Cuts prompt-processing throughput without meaningful VRAM savings vs `512` | `UBATCH=512`, `BATCH=2048` |
 | `GGML_CUDA_GRAPH_OPT=1` | Reduce CUDA kernel launch overhead | Incompatible / unstable with dynamic CPU-GPU MoE expert routing & variable-length offloading | Disabled |
-| `CTX=70000` (70K cap) | Conservative 8 GB VRAM cap | Unnecessary once `KV_TYPE_V=q4_0` + `CTX_CHECKPOINTS=2` + `ClampMoECacheMiB` freed headroom | `CTX=100000` default |
+| `CTX=100000` (100K default) | Larger raw context window | Squeezes `moe-cache-mib` below `3600` (`3492 MiB`) and increases KV pressure; Guard Sticky Epoch Compaction (`@ 30K`) already sustains infinite sessions inside `70K` | **`CTX=70000` + `MOE_CACHE_MIB=3600` unified default (`v5.1.2`)** |

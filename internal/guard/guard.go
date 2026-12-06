@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +150,16 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Transport: transport,
 		Timeout:   10 * time.Second,
 	}
+	if ctxLimit <= 0 {
+		ctxLimit = 70000
+		if raw := strings.TrimSpace(os.Getenv("GUARD_CTX")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				ctxLimit = v
+			}
+		}
+	}
+	stats := NewStats("Qwen 4 - 35B", compactAt)
+	stats.SetCtx(ctxLimit)
 	slotCtx, slotCancel := context.WithCancel(context.Background())
 	g := &Guard{
 		UpstreamURL:       u,
@@ -156,7 +167,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		CompactAt:         compactAt,
 		Client:            client,
 		StreamClient:      streamClient,
-		Stats:             NewStats("Qwen 4 - 35B", compactAt),
+		Stats:             stats,
 		Memory:            memory.NewStore(""),
 		Archive:           archive.NewStore(""),
 		Traces:            telemetry.NewStore(""),

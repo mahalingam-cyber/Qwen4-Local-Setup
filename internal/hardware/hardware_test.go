@@ -55,10 +55,15 @@ func TestParseNvidiaSMIAndClamp(t *testing.T) {
 		t.Fatalf("unexpected GPUInfo: %+v", g)
 	}
 
+	t.Setenv("CTX", "")
+	t.Setenv("GUARD_CTX", "")
 	t.Setenv("MOE_CACHE_MIB", "")
 	cfg := config.DefaultConfig()
 	if cfg.MoECacheMiB != 3600 {
 		t.Fatalf("expected default MoECacheMiB=3600, got %d", cfg.MoECacheMiB)
+	}
+	if cfg.Ctx != 70000 {
+		t.Fatalf("expected default Ctx=70000, got %d", cfg.Ctx)
 	}
 	cfg.Ctx = 65000
 	cfg.KVTypeK = "q8_0"
@@ -73,14 +78,11 @@ func TestParseNvidiaSMIAndClamp(t *testing.T) {
 		t.Fatalf("unexpected clamped value: %d (maxAllowed=%d, want 3791)", cfg.MoECacheMiB, maxAllowed)
 	}
 
-	// Verify 100K context calibration lands around ~3492-3600 MiB on 8 GB RTX 5050
-	cfg100 := config.DefaultConfig()
-	cfg100.Ctx = 100000
-	cfg100.KVTypeK = "q8_0"
-	cfg100.KVTypeV = "q4_0"
-	clamped100, max100 := ClampMoECacheMiB(&cfg100, 7664)
-	if !clamped100 || max100 != 3492 || cfg100.MoECacheMiB != 3492 {
-		t.Fatalf("expected 100K clamp to 3492 at 7664 MiB free VRAM, got clamped=%v max=%d val=%d", clamped100, max100, cfg100.MoECacheMiB)
+	// Verify default 70K context allows MoECacheMiB=3600 unclamped at 7664 MiB free VRAM (maxAllowed=3747)
+	cfg70 := config.DefaultConfig()
+	clamped70, max70 := ClampMoECacheMiB(&cfg70, 7664)
+	if clamped70 || max70 != 3747 || cfg70.MoECacheMiB != 3600 {
+		t.Fatalf("expected 70K default to keep 3600 unclamped (max=3747), got clamped=%v max=%d val=%d", clamped70, max70, cfg70.MoECacheMiB)
 	}
 }
 

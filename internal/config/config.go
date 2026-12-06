@@ -111,6 +111,10 @@ func DefaultConfig() Config {
 	}
 
 	compactAt := envInt("COMPACT_AT", 30000)
+	ctx := envInt("CTX", 0)
+	if ctx <= 0 {
+		ctx = envInt("GUARD_CTX", 70000)
+	}
 
 	return Config{
 		HomeDir:        home,
@@ -140,7 +144,7 @@ func DefaultConfig() Config {
 		LogFile:        os.Getenv("LOG_FILE"),
 		Metrics:        envBool("METRICS", true),
 
-		Ctx:              envInt("CTX", 100000),
+		Ctx:              ctx,
 		Threads:          envInt("THREADS", 6),
 		ThreadsBatch:     envInt("THREADS_BATCH", 12),
 		Batch:            envInt("BATCH", 2048),
