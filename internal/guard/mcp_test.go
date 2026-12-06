@@ -127,8 +127,19 @@ func TestGuard_MCPEndpoint(t *testing.T) {
 			"arguments": map[string]any{"ref": ref},
 		},
 	})
-	if st != 200 || !strings.Contains(string(raw), "SECRET_RECALL_LINE") {
+	if st != 200 || !strings.Contains(string(raw), "SECRET_RECALL_LINE") || !strings.Contains(string(raw), "elapsed_ms=") {
 		t.Fatalf("recall_archive by ref failed: st=%d raw=%s", st, string(raw))
+	}
+	snap := g.Stats.Snapshot()
+	foundRecallEvent := false
+	for _, ev := range snap.Events {
+		if ev.Type == "recall" && strings.Contains(ev.Detail, "ref="+ref) && strings.Contains(ev.Detail, "ms") {
+			foundRecallEvent = true
+			break
+		}
+	}
+	if !foundRecallEvent {
+		t.Fatalf("expected recall event in Guard.Stats, got %+v", snap.Events)
 	}
 
 	st, raw = postJSON(t, gs.URL+"/mcp", map[string]any{

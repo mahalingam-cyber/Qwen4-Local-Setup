@@ -581,3 +581,123 @@ func TestGuard_ZeroLLMInstantCompaction35K(t *testing.T) {
 		t.Fatalf("tool output not found in archive: %q err=%v", recalledTool, err)
 	}
 }
+
+func TestGuard_StickyEpochCompaction(t *testing.T) {
+	m, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Archive = archive.NewStore(t.TempDir())
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	sysPrompt := "SYSTEM_STICKY_KV_PREFIX"
+	history := []map[string]any{
+		{"role": "system", "content": sysPrompt},
+		{"role": "user", "content": "Goal: keep KV cache at 95%+ in internal/guard/guard.go."},
+		{"role": "assistant", "content": "step1 " + strings.Repeat("A", 35000)},
+		{"role": "user", "content": "step2 " + strings.Repeat("B", 35000)},
+		{"role": "assistant", "content": "step3 " + strings.Repeat("C", 35000)},
+		{"role": "user", "content": "step4 " + strings.Repeat("D", 35000)},
+		{"role": "assistant", "content": "tail-1"},
+		{"role": "user", "content": "tail-2"},
+		{"role": "assistant", "content": "tail-3"},
+		{"role": "user", "content": "tail-4"},
+	}
+
+	// Turn N: triggers initial epoch (CutIndex = 6)
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": history,
+	})
+	if st != 200 {
+		t.Fatalf("turn N status=%d", st)
+	}
+	if snap := g.Stats.Snapshot(); snap.Compactions != 1 {
+		t.Fatalf("expected Compactions=1 after Turn N, got %d", snap.Compactions)
+	}
+	turnNMsgs := m.captured[0]["messages"].([]any)
+	if len(turnNMsgs) != 7 {
+		t.Fatalf("expected 7 messages ([sys, seed, ack, tail-1..4]), got %d", len(turnNMsgs))
+	}
+	prefixN, _ := json.Marshal(turnNMsgs[:3])
+	fullTurnN, _ := json.Marshal(turnNMsgs)
+
+	// Turns N+1, N+2, N+3: append normal turns below CompactAt; prefix must remain byte-for-byte identical
+	for step := 1; step <= 3; step++ {
+		history = append(history,
+			map[string]any{"role": "assistant", "content": fmt.Sprintf("reply-%d", step)},
+			map[string]any{"role": "user", "content": fmt.Sprintf("follow-up-%d", step)},
+		)
+		st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+			"model":    "Qwen 4 - 35B",
+			"messages": history,
+		})
+		if st != 200 {
+			t.Fatalf("turn N+%d status=%d", step, st)
+		}
+		if snap := g.Stats.Snapshot(); snap.Compactions != 1 {
+			t.Fatalf("turn N+%d unexpectedly re-compacted: compactions=%d", step, snap.Compactions)
+		}
+		curMsgs := m.captured[step]["messages"].([]any)
+		prefixCur, _ := json.Marshal(curMsgs[:3])
+		if !bytes.Equal(prefixCur, prefixN) {
+			t.Fatalf("turn N+%d prefix diverged!\nwant: %s\ngot:  %s", step, string(prefixN), string(prefixCur))
+		}
+		// Verify all previous tail messages up to len(turnNMsgs) are also byte-for-byte identical
+		curShared, _ := json.Marshal(curMsgs[:len(turnNMsgs)])
+		if !bytes.Equal(curShared, fullTurnN) {
+			t.Fatalf("turn N+%d shared spliced suffix diverged from Turn N", step)
+		}
+	}
+
+	// Turn N+4: tail grows >= CompactAt again -> advances to Epoch 2
+	history = append(history,
+		map[string]any{"role": "assistant", "content": "big-1 " + strings.Repeat("M", 65000)},
+		map[string]any{"role": "user", "content": "big-2 " + strings.Repeat("N", 65000)},
+		map[string]any{"role": "assistant", "content": "new-tail-1"},
+		map[string]any{"role": "user", "content": "new-tail-2"},
+		map[string]any{"role": "assistant", "content": "new-tail-3"},
+		map[string]any{"role": "user", "content": "new-tail-4"},
+	)
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": history,
+	})
+	if st != 200 {
+		t.Fatalf("turn N+4 status=%d", st)
+	}
+	if snap := g.Stats.Snapshot(); snap.Compactions != 2 {
+		t.Fatalf("expected Epoch 2 advancement (Compactions=2), got %d", snap.Compactions)
+	}
+	epoch2Msgs := m.captured[4]["messages"].([]any)
+	prefix2, _ := json.Marshal(epoch2Msgs[:3])
+	if bytes.Equal(prefix2, prefixN) {
+		t.Fatalf("expected Epoch 2 seed to advance beyond Epoch 1")
+	}
+
+	// Turn N+5: sticks to Epoch 2 byte-for-byte
+	history = append(history,
+		map[string]any{"role": "assistant", "content": "after-epoch2-a"},
+		map[string]any{"role": "user", "content": "after-epoch2-u"},
+	)
+	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": history,
+	})
+	if st != 200 {
+		t.Fatalf("turn N+5 status=%d", st)
+	}
+	if snap := g.Stats.Snapshot(); snap.Compactions != 2 {
+		t.Fatalf("expected Compactions to stay 2 on Turn N+5, got %d", snap.Compactions)
+	}
+	curEpoch2Msgs := m.captured[5]["messages"].([]any)
+	prefix2Cur, _ := json.Marshal(curEpoch2Msgs[:3])
+	if !bytes.Equal(prefix2Cur, prefix2) {
+		t.Fatalf("turn N+5 did not keep Epoch 2 byte-for-byte identical prefix")
+	}
+}

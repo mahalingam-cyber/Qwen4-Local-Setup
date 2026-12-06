@@ -1,10 +1,12 @@
 package archive
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStore_SaveAndRecallByRefAndQuery(t *testing.T) {
@@ -123,5 +125,115 @@ func TestStore_RankedRecallMultiTermAndRecency(t *testing.T) {
 	}
 	if !strings.Contains(got, "ref="+ref) || !strings.Contains(got, "role=assistant") {
 		t.Fatalf("expected ref and role metadata in ranked results, got:\n%s", got)
+	}
+}
+
+func TestStore_HotCacheSpeedColdDiskLossless35KAndEviction(t *testing.T) {
+	base := t.TempDir()
+	st := NewStore(base)
+
+	// 36K+ payload (>35K) with distinct markers across head and deep tail
+	payload36K := "HEAD_MARKER_35K\n" + strings.Repeat("line_padding_abcdef\n", 1800) + "DEEP_NEEDLE_EXACT_LINE_98765 = true\n"
+	if len(payload36K) < 35000 {
+		t.Fatalf("expected >=35K payload, got %d", len(payload36K))
+	}
+
+	tSave := time.Now()
+	ref36K, n, err := st.SaveToolOutput("sess_speed", payload36K)
+	saveElapsed := time.Since(tSave)
+	if err != nil || n != len(payload36K) {
+		t.Fatalf("SaveToolOutput failed: err=%v n=%d", err, n)
+	}
+	if saveElapsed > 50*time.Millisecond {
+		t.Fatalf("SaveToolOutput exceeded 50ms: %v", saveElapsed)
+	}
+
+	// Duplicate save must hit seenRefs zero-I/O fast path
+	tDup := time.Now()
+	refDup, _, err := st.SaveToolOutput("sess_speed", payload36K)
+	dupElapsed := time.Since(tDup)
+	if err != nil || refDup != ref36K {
+		t.Fatalf("duplicate SaveToolOutput mismatch: %v %q", err, refDup)
+	}
+	if dupElapsed > 10*time.Millisecond {
+		t.Fatalf("duplicate SaveToolOutput too slow: %v", dupElapsed)
+	}
+
+	if err := st.AppendTurns("sess_speed", []any{
+		map[string]any{"role": "user", "content": "Locate HOT_TURN_MARKER_444 in archive"},
+		map[string]any{"role": "assistant", "content": "Inspecting"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify exact lossless on-disk file
+	diskBytes, err := os.ReadFile(filepath.Join(base, "sess_speed", "tool_"+ref36K+".txt"))
+	if err != nil || string(diskBytes) != payload36K {
+		t.Fatalf("on-disk verbatim mismatch: err=%v len=%d want=%d", err, len(diskBytes), len(payload36K))
+	}
+
+	// 1. Hot-cache Recall by ref & query (< 50 ms)
+	tHotRef := time.Now()
+	gotRefHot, err := st.Recall(ref36K, "", "sess_speed", 12000)
+	if err != nil || time.Since(tHotRef) > 50*time.Millisecond {
+		t.Fatalf("hot Recall(ref) failed/slow: err=%v took=%v", err, time.Since(tHotRef))
+	}
+	if !strings.HasPrefix(payload36K, strings.Split(gotRefHot, "\n[...truncated")[0]) || !strings.HasPrefix(gotRefHot, "HEAD_MARKER_35K") {
+		t.Fatalf("hot Recall(ref) verbatim mismatch: %q", gotRefHot[:120])
+	}
+
+	tHotQuery := time.Now()
+	gotQueryHot, err := st.Recall("", "DEEP_NEEDLE_EXACT_LINE_98765", "sess_speed", 12000)
+	if err != nil || time.Since(tHotQuery) > 50*time.Millisecond {
+		t.Fatalf("hot Recall(query) failed/slow: err=%v took=%v", err, time.Since(tHotQuery))
+	}
+	if !strings.Contains(gotQueryHot, "DEEP_NEEDLE_EXACT_LINE_98765 = true") || !strings.Contains(gotQueryHot, "ref="+ref36K) {
+		t.Fatalf("hot Recall(query) missing expected verbatim snippet: %q", gotQueryHot)
+	}
+
+	gotTurnHot, err := st.Recall("", "HOT_TURN_MARKER_444", "sess_speed", 12000)
+	if err != nil || !strings.Contains(gotTurnHot, "HOT_TURN_MARKER_444") {
+		t.Fatalf("hot Recall(turn query) failed: err=%v got=%q", err, gotTurnHot)
+	}
+
+	// 2. Cold-disk Recall via fresh Store (< 50 ms)
+	cold := NewStore(base)
+	tColdRef := time.Now()
+	gotRefCold, err := cold.Recall(ref36K, "", "sess_speed", 12000)
+	if err != nil || time.Since(tColdRef) > 50*time.Millisecond {
+		t.Fatalf("cold Recall(ref) failed/slow: err=%v took=%v", err, time.Since(tColdRef))
+	}
+	if gotRefCold != gotRefHot {
+		t.Fatalf("cold Recall(ref) differed from hot Recall(ref)")
+	}
+
+	tColdQuery := time.Now()
+	gotQueryCold, err := cold.Recall("", "DEEP_NEEDLE_EXACT_LINE_98765", "sess_speed", 12000)
+	if err != nil || time.Since(tColdQuery) > 50*time.Millisecond {
+		t.Fatalf("cold Recall(query) failed/slow: err=%v took=%v", err, time.Since(tColdQuery))
+	}
+	if !strings.Contains(gotQueryCold, "DEEP_NEEDLE_EXACT_LINE_98765 = true") {
+		t.Fatalf("cold Recall(query) missing expected snippet: %q", gotQueryCold)
+	}
+
+	// 3. 16 MiB RAM cap eviction test: write > 18 MiB across refs, confirm RAM <= 16 MiB and evicted entry falls back to disk
+	chunk := strings.Repeat("Z", 1024*1024) // 1 MiB
+	var evictedRef string
+	for i := 0; i < 18; i++ {
+		p := fmt.Sprintf("CHUNK_%02d_%s", i, chunk[:1024*1024-12])
+		r, _, err := st.SaveToolOutput("sess_cap", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			evictedRef = r
+		}
+	}
+	if hb := st.hotCacheBytes(); hb > maxHotCacheBytes {
+		t.Fatalf("hot cache exceeded 16 MiB cap: %d > %d", hb, maxHotCacheBytes)
+	}
+	gotEvicted, err := st.Recall(evictedRef, "", "sess_cap", 12000)
+	if err != nil || !strings.HasPrefix(gotEvicted, "CHUNK_00_") {
+		t.Fatalf("expected evicted entry to recall from disk fallback, got err=%v prefix=%q", err, gotEvicted[:32])
 	}
 }

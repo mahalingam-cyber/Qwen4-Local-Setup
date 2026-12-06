@@ -31,12 +31,19 @@ const (
 	ToolTrimMarker        = "\n[...truncated by qwen4_guard...]\n"
 	LoopReminder          = "Stop repeating the same failing tool call; inspect the error and try a different approach."
 	maxLoopHistoryEntries = 256
+	maxEpochCacheEntries  = 256
 	maxChatBodyBytes      = 64 << 20
 	maxDeterministicSeed  = 3500
 )
 
 // Message is an OpenAI chat message payload map.
 type Message = map[string]any
+
+type compactionEpoch struct {
+	CutIndex int
+	SeedMsg  Message
+	AckMsg   Message
+}
 
 // Guard tracks loop history, runtime stats, and proxies requests to llama-server.
 type Guard struct {
@@ -60,6 +67,10 @@ type Guard struct {
 	loopMu      sync.Mutex
 	loopHistory map[string][]string
 	loopOrder   []string
+
+	epochMu    sync.Mutex
+	epochCache map[string]compactionEpoch
+	epochOrder []string
 }
 
 // Close releases background resources held by Guard (such as the 1 Hz telemetry sampler).
@@ -115,6 +126,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		mcpHubClient:      mcpHubClient,
 		keepaliveInterval: 10 * time.Second,
 		loopHistory:       make(map[string][]string),
+		epochCache:        make(map[string]compactionEpoch),
 	}
 
 	rp := httputil.NewSingleHostReverseProxy(u)
@@ -355,6 +367,75 @@ func deriveSessionID(headers http.Header, messages []any) string {
 	raw, _ := json.Marshal(messages[:n])
 	sum := sha256.Sum256(raw)
 	return "sess_" + hex.EncodeToString(sum[:])[:16]
+}
+
+func (g *Guard) getEpoch(sessionID string) (compactionEpoch, bool) {
+	if g == nil || sessionID == "" {
+		return compactionEpoch{}, false
+	}
+	g.epochMu.Lock()
+	defer g.epochMu.Unlock()
+	if g.epochCache == nil {
+		return compactionEpoch{}, false
+	}
+	ep, ok := g.epochCache[sessionID]
+	if !ok {
+		return compactionEpoch{}, false
+	}
+	// Promote to MRU
+	for i, k := range g.epochOrder {
+		if k == sessionID {
+			g.epochOrder = append(g.epochOrder[:i], g.epochOrder[i+1:]...)
+			g.epochOrder = append(g.epochOrder, sessionID)
+			break
+		}
+	}
+	return ep, true
+}
+
+func (g *Guard) setEpoch(sessionID string, ep compactionEpoch) {
+	if g == nil || sessionID == "" {
+		return
+	}
+	g.epochMu.Lock()
+	defer g.epochMu.Unlock()
+	if g.epochCache == nil {
+		g.epochCache = make(map[string]compactionEpoch)
+	}
+	if _, exists := g.epochCache[sessionID]; exists {
+		for i, k := range g.epochOrder {
+			if k == sessionID {
+				g.epochOrder = append(g.epochOrder[:i], g.epochOrder[i+1:]...)
+				break
+			}
+		}
+	} else {
+		for len(g.epochCache) >= maxEpochCacheEntries && len(g.epochOrder) > 0 {
+			oldest := g.epochOrder[0]
+			g.epochOrder = g.epochOrder[1:]
+			delete(g.epochCache, oldest)
+		}
+	}
+	g.epochOrder = append(g.epochOrder, sessionID)
+	g.epochCache[sessionID] = ep
+}
+
+func (g *Guard) deleteEpoch(sessionID string) {
+	if g == nil || sessionID == "" {
+		return
+	}
+	g.epochMu.Lock()
+	defer g.epochMu.Unlock()
+	if _, exists := g.epochCache[sessionID]; !exists {
+		return
+	}
+	delete(g.epochCache, sessionID)
+	for i, k := range g.epochOrder {
+		if k == sessionID {
+			g.epochOrder = append(g.epochOrder[:i], g.epochOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 func toolCallSig(m map[string]any) string {
@@ -757,7 +838,6 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 		sessionID := deriveSessionID(headers, messages)
 		messages, loopBroken = g.checkAndBreakLoop(messages)
 		body["messages"] = messages
-		est = EstimateTokens(messages, tools)
 
 		var sysPrefix []any
 		idx := 0
@@ -780,7 +860,6 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 			if rec, err := g.Memory.LoadFresh(projectID, memory.DefaultMaxAge); err == nil && rec != nil {
 				messages = injectRestoredMemory(messages, rec.Summary)
 				body["messages"] = messages
-				est = EstimateTokens(messages, tools)
 				if len(messages) > 0 {
 					if m0, ok := messages[0].(map[string]any); ok && m0["role"] == "system" {
 						sysPrefix = []any{m0}
@@ -790,6 +869,31 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 				nonSysCount = len(messages) - idx
 			}
 		}
+
+		// Sticky Epoch Compaction: if an active epoch exists for sessionID and client history
+		// exceeds epoch.CutIndex, splice [sysPrefix..., SeedMsg, AckMsg, messages[CutIndex:]...]
+		// first so llama-server keeps 95-99% KV-cache hits across subsequent turns.
+		splicedHeaderLen := 0
+		splicedCutBase := 0
+		if ep, hasEpoch := g.getEpoch(sessionID); hasEpoch {
+			if len(rawMsgs) > ep.CutIndex {
+				spliced := make([]any, 0, len(sysPrefix)+2+(len(messages)-ep.CutIndex))
+				spliced = append(spliced, sysPrefix...)
+				spliced = append(spliced, ep.SeedMsg, ep.AckMsg)
+				spliced = append(spliced, messages[ep.CutIndex:]...)
+				splicedHeaderLen = len(sysPrefix) + 2
+				splicedCutBase = ep.CutIndex
+				messages = spliced
+				body["messages"] = messages
+				idx = len(sysPrefix)
+				nonSysCount = len(messages) - idx
+			} else {
+				// Client reset/truncated history below previous cut point; clear stale epoch.
+				g.deleteEpoch(sessionID)
+			}
+		}
+
+		est = EstimateTokens(messages, tools)
 
 		// Strictly append-only below CompactAt: only mask/compact once est >= compactAt.
 		if est >= compactAt {
@@ -806,8 +910,9 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 			// Stage B: Deterministic Binding-State Seed only if still >= CompactAt after Stage A.
 			if est >= compactAt && nonSysCount >= 6 {
 				tCompact := time.Now()
-				middle := messages[idx : len(messages)-4]
-				tail := messages[len(messages)-4:]
+				cutPos := len(messages) - 4
+				middle := messages[idx:cutPos]
+				tail := messages[cutPos:]
 				if g.Archive != nil {
 					if err := g.Archive.AppendTurns(sessionID, middle); err != nil {
 						log.Printf("[guard] archive append error: %v", err)
@@ -828,16 +933,24 @@ func (g *Guard) applyRulesWithHeaders(_ context.Context, headers http.Header, bo
 						log.Printf("[guard] project memory save error: %v", err)
 					}
 				}
+				seedMsg := Message{"role": "user", "content": seedContent}
+				ackMsg := Message{"role": "assistant", "content": "Understood. I have the Binding-State Seed and will continue from the latest messages, using recall_archive on qwen4-health MCP if verbatim earlier lines are needed."}
+				newCutIndex := cutPos
+				if splicedHeaderLen > 0 {
+					newCutIndex = splicedCutBase + (cutPos - splicedHeaderLen)
+				}
+				g.setEpoch(sessionID, compactionEpoch{
+					CutIndex: newCutIndex,
+					SeedMsg:  seedMsg,
+					AckMsg:   ackMsg,
+				})
 				compacted := make([]any, 0, len(sysPrefix)+2+len(tail))
 				compacted = append(compacted, sysPrefix...)
-				compacted = append(compacted,
-					map[string]any{"role": "user", "content": seedContent},
-					map[string]any{"role": "assistant", "content": "Understood. I have the Binding-State Seed and will continue from the latest messages, using recall_archive on qwen4-health MCP if verbatim earlier lines are needed."},
-				)
+				compacted = append(compacted, seedMsg, ackMsg)
 				compacted = append(compacted, tail...)
 				newEst := EstimateTokens(compacted, tools)
 				compactMs := time.Since(tCompact).Milliseconds()
-				log.Printf("[guard] compacted ~%d -> ~%d tokens (compact_ms=%d, session=%s)", est, newEst, compactMs, sessionID)
+				log.Printf("[guard] compacted ~%d -> ~%d tokens (compact_ms=%d, cut=%d, session=%s)", est, newEst, compactMs, newCutIndex, sessionID)
 				if g.Stats != nil {
 					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens (compact_ms=%d, session=%s)", est, newEst, compactMs, sessionID))
 				}

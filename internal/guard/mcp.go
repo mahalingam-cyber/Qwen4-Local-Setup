@@ -179,7 +179,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "4.1.0",
+				"version": "4.1.1",
 			},
 		}, nil)
 	case "tools/list":
@@ -247,16 +247,33 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 				}, nil)
 				return
 			}
+			t0 := time.Now()
 			txt, err := g.Archive.Recall(a.Ref, a.Query, a.SessionID, a.MaxChars)
+			elapsedMs := float64(time.Since(t0).Microseconds()) / 1000.0
+			targetLabel := strings.TrimSpace(a.Ref)
+			if targetLabel != "" {
+				targetLabel = "ref=" + targetLabel
+			} else if q := strings.TrimSpace(a.Query); q != "" {
+				targetLabel = fmt.Sprintf("query=%q", q)
+			} else {
+				targetLabel = "ref=list"
+			}
 			if err != nil {
+				if g.Stats != nil {
+					g.Stats.RecordEvent("recall", fmt.Sprintf("%s | %.2f ms (error)", targetLabel, elapsedMs))
+				}
 				writeRPC(w, req.ID, map[string]any{
 					"content": []map[string]any{{"type": "text", "text": err.Error()}},
 					"isError": true,
 				}, nil)
 				return
 			}
+			if g.Stats != nil {
+				g.Stats.RecordEvent("recall", fmt.Sprintf("%s | %.2f ms", targetLabel, elapsedMs))
+			}
+			header := fmt.Sprintf("[recall_archive %s elapsed_ms=%.2f]", targetLabel, elapsedMs)
 			writeRPC(w, req.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": txt}},
+				"content": []map[string]any{{"type": "text", "text": header + "\n" + txt}},
 				"isError": false,
 			}, nil)
 		default:
