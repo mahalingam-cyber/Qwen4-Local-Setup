@@ -595,6 +595,7 @@ export default function App() {
   const vPct = (vUsed / vTotal) * 100;
   const pLim = gpu?.power_limit_w && gpu.power_limit_w > 0 ? gpu.power_limit_w : 55;
   const tempC = gpu?.temp_c || 0;
+  const ctxLimit = g?.ctx && g.ctx > 0 ? g.ctx : 100000;
   const modelMap = Object.fromEntries((status?.models || []).map((m) => [m.id, m.status]));
   const events = (g?.events || []).filter((e) => evFilter === "all" || e.type === evFilter).slice().reverse();
 
@@ -616,7 +617,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v3.2
+                v4.0
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
@@ -762,10 +763,10 @@ export default function App() {
             />
             <RadialGauge
               label="Context Depth"
-              valueText={`${(g?.last_prompt_tokens || 0).toLocaleString()} / 100,000`}
+              valueText={`${(g?.last_prompt_tokens || 0).toLocaleString()} / ${ctxLimit.toLocaleString()}`}
               subText={`compact @ ${(g?.compact_at || 30000).toLocaleString()}`}
-              centerText={`${Math.min(100, ((g?.last_prompt_tokens || 0) / 100000) * 100).toFixed(0)}%`}
-              pct={((g?.last_prompt_tokens || 0) / 100000) * 100}
+              centerText={`${Math.min(100, ((g?.last_prompt_tokens || 0) / ctxLimit) * 100).toFixed(0)}%`}
+              pct={((g?.last_prompt_tokens || 0) / ctxLimit) * 100}
               strokeColor={theme.accent}
               trackColor={trackColor}
               icon={<Database className="h-3.5 w-3.5" />}

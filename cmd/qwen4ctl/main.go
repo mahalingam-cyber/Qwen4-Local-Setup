@@ -59,8 +59,6 @@ func main() {
 		reps := fs.Int("reps", 5, "Measured repetitions")
 		_ = fs.Parse(args)
 		err = bench.APIBench(cfg, *pt, *mt, *reps)
-	case "quality-bench":
-		err = bench.QualityBench(cfg)
 	case "memory":
 		err = cmdMemory(args)
 	case "service":
@@ -103,7 +101,6 @@ Commands:
   probe                Preflight check, generate models.ini, and print resolved llama-server command
   watch                Live 2s terminal + CSV monitor (tok/s, RAM, swap, VRAM, SM clock, temp)
   api-bench            Run 1 warm-up + 5 measured 4K streaming runs (logs CSV)
-  quality-bench        Run external coding-quality harness against live server
   memory list|clear    Manage persisted per-project compacted summaries
   service <action>     Manage systemd user service (install|start|stop|restart|status|logs)
   health | metrics | telemetry | syscheck

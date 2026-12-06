@@ -10,7 +10,6 @@ import (
 // Config holds all runtime paths, server ports, and Qwen4 tuning knobs.
 type Config struct {
 	HomeDir       string
-	ScriptDir     string
 	LlamaRoot     string
 	LlamaBuild    string
 	Bin           string
@@ -84,7 +83,6 @@ type Config struct {
 	CUDAFAAllQuants  string
 	BuildJobs        int
 	ConfirmKill      bool
-	QualityPy        string
 
 	CloudAPIURL string
 	CloudAPIKey string
@@ -97,13 +95,6 @@ func DefaultConfig() Config {
 	home, _ := os.UserHomeDir()
 	if home == "" {
 		home = os.Getenv("HOME")
-	}
-	exe, _ := os.Executable()
-	scriptDir := filepath.Dir(exe)
-	if wd, err := os.Getwd(); err == nil {
-		if _, err := os.Stat(filepath.Join(wd, "qwen4_quality.py")); err == nil {
-			scriptDir = wd
-		}
 	}
 
 	llamaRoot := envStr("QWEN4_LLAMA_ROOT", filepath.Join(home, "llama.cpp-qwen4"))
@@ -121,7 +112,6 @@ func DefaultConfig() Config {
 
 	return Config{
 		HomeDir:        home,
-		ScriptDir:      scriptDir,
 		LlamaRoot:      llamaRoot,
 		LlamaBuild:     llamaBuild,
 		Bin:            bin,
@@ -195,7 +185,6 @@ func DefaultConfig() Config {
 		CUDAFAAllQuants: envStr("CUDA_FA_ALL_QUANTS", "ON"),
 		BuildJobs:       envInt("BUILD_JOBS", 16),
 		ConfirmKill:     envBool("CONFIRM_KILL", false),
-		QualityPy:       envStr("QUALITY_PY", filepath.Join(scriptDir, "qwen4_quality.py")),
 
 		CloudAPIURL: os.Getenv("CLOUD_API_URL"),
 		CloudAPIKey: os.Getenv("CLOUD_API_KEY"),

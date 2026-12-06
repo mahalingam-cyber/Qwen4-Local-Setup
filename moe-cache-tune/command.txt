@@ -1,1 +1,0 @@
-/home/ml/llama.cpp-qwen4/build/bin/llama-server -m /home/ml/models/Qwen4-35B-A3B-UD-IQ3_XXS/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -ngl 99 --cpu-moe --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -c 100000 -b 2048 -ub 512 -fa on --cache-type-k q8_0 --cache-type-v q4_0 --kv-unified -t 6 -tb 12 --cpu-mask 0x555 --cpu-strict 1 --poll 100

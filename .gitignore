@@ -8,3 +8,7 @@ models.ini
 thinking_payload.json
 /qwen4ctl
 web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+moe-cache-tune/
+*.trace

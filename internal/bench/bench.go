@@ -342,54 +342,6 @@ func APIBench(cfg config.Config, promptTokens, maxTokens, reps int) error {
 	return nil
 }
 
-// QualityBench invokes qwen4_quality.py against the live server with NO_PROXY set.
-func QualityBench(cfg config.Config) error {
-	if _, err := os.Stat(cfg.QualityPy); err != nil {
-		return fmt.Errorf("qwen4_quality.py not found at %s", cfg.QualityPy)
-	}
-	if err := os.MkdirAll(cfg.BenchLogDir, 0o755); err != nil {
-		return err
-	}
-	label := os.Getenv("QB_LABEL")
-	if label == "" {
-		label = fmt.Sprintf("kv%s-%s_min%s_ctx%d_think%d", cfg.KVTypeK, cfg.KVTypeV, cfg.MinP, cfg.Ctx, cfg.ReasoningBudget)
-	}
-	n := envOr("QB_N", "2")
-	temp := envOr("QB_TEMP", "0.2")
-	think := envOr("QB_THINK", "auto")
-
-	args := []string{
-		cfg.QualityPy, "run",
-		"--host", cfg.Host,
-		"--port", strconv.Itoa(cfg.Port),
-		"--api-key", cfg.APIKey,
-		"--model", cfg.ModelName,
-		"--out-dir", cfg.BenchLogDir,
-		"--label", label,
-		"--n", n,
-		"--temp", temp,
-		"--think", think,
-	}
-	if v := os.Getenv("QB_QUICK"); v == "1" {
-		args = append(args, "--quick")
-	}
-	if v := os.Getenv("QB_TASKS"); v != "" {
-		args = append(args, "--tasks", v)
-	}
-	if v := os.Getenv("QB_THINK_BUDGET"); v != "" {
-		args = append(args, "--think-budget", v)
-	}
-	if v := os.Getenv("QB_MAX_TOKENS"); v != "" {
-		args = append(args, "--max-tokens", v)
-	}
-
-	cmd := exec.Command("python3", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost")
-	return cmd.Run()
-}
-
 // Install clones/updates mainline llama.cpp and builds llama-server, llama-bench, and llama-cli.
 func Install(cfg config.Config) error {
 	nvcc, err := findNVCC()

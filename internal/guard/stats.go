@@ -71,6 +71,7 @@ type StatsSnapshot struct {
 	GuardEnabled      bool         `json:"guard_enabled"`
 	ActiveModel       string       `json:"active_model"`
 	CompactAt         int          `json:"compact_at"`
+	Ctx               int          `json:"ctx"`
 	LastPromptTokens  int          `json:"last_prompt_tokens"`
 	TotalRequests     uint64       `json:"total_requests"`
 	Compactions       uint64       `json:"compactions"`
@@ -799,6 +800,7 @@ func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
 		snap = g.Stats.Snapshot()
 		gpu, mem, cpu = g.Stats.TelemetrySnapshot()
 	}
+	snap.Ctx = g.CtxLimit
 	models, childPort := g.queryRouterModels(ctx)
 	lm := g.queryLlamaMetrics(ctx, childPort)
 	return StatusResponse{

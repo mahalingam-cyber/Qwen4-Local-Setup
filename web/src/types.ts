@@ -10,6 +10,7 @@ export interface StatsSnapshot {
   guard_enabled: boolean;
   active_model: string;
   compact_at: number;
+  ctx: number;
   last_prompt_tokens: number;
   total_requests: number;
   compactions: number;
