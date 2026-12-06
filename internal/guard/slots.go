@@ -282,7 +282,6 @@ func (g *Guard) MaybeRestoreSlot(ctx context.Context, sessionID string) {
 		g.slotMu.Unlock()
 		return
 	}
-	g.slotRestoredPort[sessionID] = childPort
 	g.slotMu.Unlock()
 
 	rctx, cancel := context.WithTimeout(ctx, slotRestoreTimeout)
@@ -292,6 +291,12 @@ func (g *Guard) MaybeRestoreSlot(ctx context.Context, sessionID string) {
 		log.Printf("[guard] slot restore warning (%s on :%d): %v", filename, childPort, err)
 		return
 	}
+	g.slotMu.Lock()
+	if g.slotRestoredPort == nil {
+		g.slotRestoredPort = make(map[string]int)
+	}
+	g.slotRestoredPort[sessionID] = childPort
+	g.slotMu.Unlock()
 	log.Printf("[guard] restored KV slot %s on child :%d (session=%s)", filename, childPort, sessionID)
 	if g.Stats != nil {
 		g.Stats.RecordEvent("slot_restore", fmt.Sprintf("restored %s on child :%d (session=%s)", filename, childPort, sessionID))
@@ -323,7 +328,7 @@ func (g *Guard) postSlotAction(ctx context.Context, childPort int, action, filen
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, target)
 	}
 	return nil

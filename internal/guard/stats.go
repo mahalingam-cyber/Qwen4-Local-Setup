@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1092,7 +1093,16 @@ func (g *Guard) runStatusSampler() {
 		case <-g.statusStopCh:
 			return
 		case <-ticker.C:
-			g.refreshStatusCache(context.Background())
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[guard] status sampler panic recovered: %v", r)
+					}
+				}()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				g.refreshStatusCache(ctx)
+			}()
 		}
 	}
 }
@@ -1117,7 +1127,7 @@ func (g *Guard) refreshStatusCache(ctx context.Context) StatusResponse {
 	return res
 }
 
-func (g *Guard) getStatusResponse(ctx context.Context) StatusResponse {
+func (g *Guard) getCachedStatusResponse(ctx context.Context) StatusResponse {
 	g.statusMu.RLock()
 	cached := g.cachedStatus
 	ok := g.statusCached
@@ -1139,7 +1149,7 @@ func (g *Guard) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	res := g.getStatusResponse(r.Context())
+	res := g.getCachedStatusResponse(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -1155,7 +1165,7 @@ func (g *Guard) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 
 	send := func() bool {
-		raw, err := json.Marshal(g.getStatusResponse(r.Context()))
+		raw, err := json.Marshal(g.getCachedStatusResponse(r.Context()))
 		if err != nil {
 			return false
 		}

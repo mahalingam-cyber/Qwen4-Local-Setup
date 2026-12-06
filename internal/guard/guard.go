@@ -446,7 +446,9 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			r.ContentLength = int64(len(raw))
 			r.Header.Set("Content-Length", fmt.Sprintf("%d", len(raw)))
-			g.Proxy.ServeHTTP(w, r)
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			g.Proxy.ServeHTTP(rec, r)
+			meta.StatusCode = rec.status
 			g.recordTurnTelemetry(meta)
 			return
 		} else {
@@ -1577,12 +1579,15 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 	}
 
 	reader := bufio.NewReader(resp.Body)
+	doneSent := false
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			if bytes.HasPrefix(line, []byte("data:")) {
 				payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-				if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+				if bytes.Equal(payload, []byte("[DONE]")) {
+					doneSent = true
+				} else if len(payload) > 0 {
 					if firstDataTime.IsZero() {
 						firstDataTime = time.Now()
 					}
@@ -1633,6 +1638,11 @@ func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Requ
 					meta.Aborted = true
 				}
 				log.Printf("[guard] client disconnected -> aborted upstream")
+			} else if !doneSent {
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
 			}
 			return
 		}
@@ -1651,6 +1661,27 @@ func (g *Guard) recordUsagePromptTokens(payload []byte) {
 	if err := json.Unmarshal(payload, &parsed); err == nil && parsed.Usage.PromptTokens > 0 {
 		g.Stats.SetLastPromptTokens(parsed.Usage.PromptTokens)
 	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if sr.status == 0 {
+		sr.status = http.StatusOK
+	}
+	return sr.ResponseWriter.Write(b)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
 }
 
 func asInt(v any) (int, bool) {

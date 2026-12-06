@@ -965,3 +965,88 @@ func TestGuard_APIKeyAuth(t *testing.T) {
 		t.Fatalf("expected 200 on /dashboard, got %d", dResp.StatusCode)
 	}
 }
+
+func TestGuard_NonStreamErrorStatusAndNoSlotSave(t *testing.T) {
+	t.Setenv("QWEN4_SELF_HEAL", "0")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "loading model", http.StatusServiceUnavailable)
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 70000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetTraces(telemetry.NewStore(t.TempDir()))
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, gs.URL+"/v1/chat/completions", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Session-ID", "sess_err_503")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", resp.StatusCode)
+	}
+
+	trResp, err := http.Get(gs.URL + "/api/guard/traces?limit=10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trResp.Body.Close()
+	var trOut struct {
+		Traces []telemetry.TraceRecord `json:"traces"`
+	}
+	if err := json.NewDecoder(trResp.Body).Decode(&trOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(trOut.Traces) != 1 || trOut.Traces[0].StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected trace with status_code=503, got %+v", trOut.Traces)
+	}
+
+	g.slotMu.Lock()
+	_, scheduled := g.slotIdleTimers["sess_err_503"]
+	g.slotMu.Unlock()
+	if scheduled {
+		t.Fatalf("did not expect slot save timer scheduled on 503 response")
+	}
+}
+
+func TestGuard_SSEMidStreamEOFEmitsDone(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		// Close without sending data: [DONE]
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 70000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	st, raw := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200, got %d", st)
+	}
+	if !strings.Contains(string(raw), "data: [DONE]\n\n") {
+		t.Fatalf("expected fallback data: [DONE] on mid-stream EOF, got %q", string(raw))
+	}
+}

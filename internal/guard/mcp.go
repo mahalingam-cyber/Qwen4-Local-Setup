@@ -254,7 +254,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]any{
 				"name":    "qwen4ctl",
-				"version": "5.1.3",
+				"version": "5.1.4",
 			},
 		}, nil)
 	case "tools/list":
@@ -297,7 +297,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch p.Name {
 		case "get_runtime_health":
-			status := g.buildStatusResponse(r.Context())
+			status := g.getCachedStatusResponse(r.Context())
 			raw, _ := json.MarshalIndent(status, "", "  ")
 			writeRPC(w, req.ID, map[string]any{
 				"content": []map[string]any{

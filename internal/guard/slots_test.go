@@ -142,6 +142,18 @@ func TestSlots_SaveRestoreAndGracefulFallback(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("expected restore attempt on session2, got %v", actions)
 	}
+	actions = nil
+	mu.Unlock()
+
+	// 3b. Transient failure did not mark port restored; once upstream recovers, retry succeeds and then caches
+	failRestore.Store(false)
+	g.MaybeRestoreSlot(context.Background(), session2)
+	g.MaybeRestoreSlot(context.Background(), session2)
+	mu.Lock()
+	if len(actions) != 1 || actions[0] != "restore:"+SlotFilename(session2) {
+		mu.Unlock()
+		t.Fatalf("expected single successful retry restore for session2, got %v", actions)
+	}
 	mu.Unlock()
 
 	// 4. Verify chat request still succeeds end-to-end even when slot restore fails
