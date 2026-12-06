@@ -152,7 +152,7 @@ func DefaultConfig() Config {
 		NGL:              envInt("NGL", 99),
 		CPUMoE:           envBool("CPU_MOE", true),
 		NCpuMoE:          os.Getenv("N_CPU_MOE"),
-		MoECacheMiB:      envInt("MOE_CACHE_MIB", 3450),
+		MoECacheMiB:      envInt("MOE_CACHE_MIB", 3600),
 		MoECacheCPUShare: envStr("MOE_CACHE_CPU_SHARE", "0.98"),
 		LazyEngram:       envBool("LAZY_ENGRAM", true),
 		EngramCPU:        envBool("ENGRAM_CPU", true),

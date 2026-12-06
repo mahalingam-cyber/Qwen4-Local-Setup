@@ -71,7 +71,7 @@ flowchart LR
 
 | Tier | Hardware | Recommended Quant & Env Overrides | Notes |
 |---|---|---|---|
-| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3450` (auto-clamped `>=512 MiB` free)<br>`CTX=100000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **36.2–39.7 tok/s** streaming SSE throughput at 100K. |
+| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3600` (auto-clamped `>=512 MiB` free)<br>`CTX=100000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **36.2–39.7 tok/s** streaming SSE throughput at 100K. |
 | **Mid-Range** | **12–16 GB VRAM**<br>**32 GB RAM** + NVMe SSD | `UD-IQ3_XXS`, `UD-Q3_K_XL`, or `UD-IQ4_XS`<br>`MOE_CACHE_MIB=8000`–`11000`<br>`CTX=100000`–`131072` | Higher VRAM MoE cache hit rate and larger context headroom. |
 | **High-End** | **24 GB+ VRAM**<br>**32–64 GB RAM** | `UD-Q4_K_XL`<br>`MOE_CACHE_MIB=14000+` (or `CPU_MOE=0` when full model fits in VRAM) | Near-full or full GPU-resident MoE execution. |
 
@@ -88,7 +88,7 @@ cd Qwen4-Local-Setup
 # 1. Build the single Go binary (qwen4ctl) — no Node.js required
 make build
 
-# 2. Install build deps & compile llama.cpp (pinned to LLAMA_REF=fac2b15; set LLAMA_REF=master for tip) into ~/llama.cpp-qwen4
+# 2. Install build deps & compile llama.cpp (pinned to LLAMA_REF=2ed8d09; set LLAMA_REF=master for tip) into ~/llama.cpp-qwen4
 ./qwen4ctl install
 
 # 3. Download Qwen4-35B-A3B UD-IQ3_XXS (~28.7 GB) to ~/models/Qwen4-35B-A3B-UD-IQ3_XXS
@@ -120,7 +120,7 @@ make build
 | `./qwen4ctl api-bench` | 1 warm-up + 5 measured 4K streaming runs with background GPU sampling (logs CSV) |
 | `./qwen4ctl telemetry` | One-shot snapshot of GPU, RAM, and `llama-server` `/metrics` |
 | `./qwen4ctl health` | Query `/health` on `127.0.0.1:4026` |
-| `./qwen4ctl install` | Clone/update `llama.cpp` (`LLAMA_REF=fac2b15` default) and build `llama-server`, `llama-bench`, `llama-cli` |
+| `./qwen4ctl install` | Clone/update `llama.cpp` (`LLAMA_REF=2ed8d09` default) and build `llama-server`, `llama-bench`, `llama-cli` |
 | `./qwen4ctl download` / `download-vision` | Download `UD-IQ3_XXS` or `mmproj-BF16.gguf` |
 | `go test -race -count=1 ./...` | Run all Go unit tests (`archive`, `eval`, `guard`, `hardware`, `memory`, `preset`, `service`, `telemetry`) |
 
@@ -135,7 +135,7 @@ make build
 - `CTX` (default `100000`), `COMPACT_AT` / `GUARD_COMPACT_AT` (default `30000`)
 - `QWEN4_ARCHIVE_DIR` (`~/.cache/qwen4-archive`), `QWEN4_SLOT_DIR` (`~/.cache/qwen4-slots`), `QWEN4_TRACE_DIR` (`~/.cache/qwen4-traces`)
 - `QWEN4_CODE_INDEX_MCP` (`http://127.0.0.1:4028/mcp`)
-- `MOE_CACHE_MIB` (`3450`), `MOE_CACHE_CPU_SHARE` (`0.98`), `LLAMA_REF` (`fac2b15`)
+- `MOE_CACHE_MIB` (`3600`), `MOE_CACHE_CPU_SHARE` (`0.98`), `LLAMA_REF` (`2ed8d09`)
 - `GUARD_SELF_HEAL=1`, `PROJECT_MEMORY=1`, `CLOUD_API_URL` / `CLOUD_API_KEY` / `CLOUD_MODEL` / `CLOUD_ON_LOOP`
 
 </details>

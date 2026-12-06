@@ -174,7 +174,7 @@ func ClampMoECacheMiB(cfg *config.Config, freeVRAMMiB int) (clamped bool, maxAll
 		return false, cfg.MoECacheMiB
 	}
 	const headroomMiB = 512
-	const densePlusComputeMiB = 2455 + 700
+	const densePlusComputeMiB = 2650
 	kvMiB := EstimateKVMiB(cfg.Ctx, cfg.KVTypeK, cfg.KVTypeV)
 	maxAllowed = freeVRAMMiB - headroomMiB - kvMiB - densePlusComputeMiB
 	if maxAllowed < 0 {

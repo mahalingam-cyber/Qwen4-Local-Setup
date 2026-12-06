@@ -38,6 +38,7 @@ func RenderUnit(execPath, workDir string) string {
 	}
 	b.WriteString("Environment=NO_PROXY=127.0.0.1,localhost,::1\n")
 	b.WriteString("Environment=no_proxy=127.0.0.1,localhost,::1\n")
+	b.WriteString("Environment=LLAMA_MOE_CACHE_DIRECT_IO=1\n")
 	b.WriteString("Restart=always\n")
 	b.WriteString("RestartSec=3\n\n")
 	b.WriteString("[Install]\n")

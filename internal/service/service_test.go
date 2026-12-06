@@ -14,6 +14,7 @@ func TestRenderUnit(t *testing.T) {
 		"ExecStart=/usr/local/bin/qwen4ctl run",
 		"WorkingDirectory=/opt/qwen4",
 		"Environment=NO_PROXY=127.0.0.1,localhost,::1",
+		"Environment=LLAMA_MOE_CACHE_DIRECT_IO=1",
 		"Restart=always",
 		"RestartSec=3",
 		"WantedBy=default.target",

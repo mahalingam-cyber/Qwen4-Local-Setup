@@ -342,9 +342,9 @@ func APIBench(cfg config.Config, promptTokens, maxTokens, reps int) error {
 	return nil
 }
 
-const DefaultLlamaRef = "fac2b15"
+const DefaultLlamaRef = "2ed8d09"
 
-// Install clones/updates llama.cpp at LLAMA_REF (default fac2b15; set LLAMA_REF=master for tip) and builds llama-server, llama-bench, and llama-cli.
+// Install clones/updates llama.cpp at LLAMA_REF (default 2ed8d09 / PR #33698; set LLAMA_REF=master for tip) and builds llama-server, llama-bench, and llama-cli.
 func Install(cfg config.Config) error {
 	nvcc, err := findNVCC()
 	if err != nil {

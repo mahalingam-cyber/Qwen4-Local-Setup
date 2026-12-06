@@ -221,6 +221,9 @@ func cmdRun(cfg config.Config) error {
 	fmt.Printf("[qwen4ctl] Starting llama-server router on http://%s:%d\n", cfg.Host, listenPort)
 
 	cmd := exec.Command(cfg.Bin, args...)
+	if os.Getenv("LLAMA_MOE_CACHE_DIRECT_IO") == "" {
+		cmd.Env = append(os.Environ(), "LLAMA_MOE_CACHE_DIRECT_IO=1")
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

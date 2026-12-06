@@ -25,7 +25,7 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 		"load-on-startup = true",
 		"ctx-size = 100000",
 		"ctx-checkpoints = 2",
-		"moe-cache-mib = 3450",
+		"moe-cache-mib = 3600",
 		"moe-cache-cpu-share = 0.98",
 		"cache-ram = 512",
 		"slot-save-path =",

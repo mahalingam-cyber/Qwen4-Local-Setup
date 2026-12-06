@@ -9,14 +9,16 @@ All measurements below were recorded on the **8 GB NVIDIA GeForce RTX 5050 Lapto
 Running a 35B MoE (`UD-IQ3_XXS`) model on an 8 GB VRAM / single-channel DDR5 laptop hits two hard physical bottlenecks:
 
 1. **VRAM Budget (8,151 MiB total):**
-   - Dense attention/norms + CUDA compute buffers: `~3,155 MiB`
-   - 100K unified KV cache (`q8_0` K / `q4_0` V, `ctx-checkpoints = 2`): `~1,497 MiB`
+   - Dense attention/norms + CUDA compute buffers: `~2,650 MiB` (calibrated in `ClampMoECacheMiB` for `v5.1.1`)
+   - 100K unified KV cache (`q8_0` K / `q4_0` V, `ctx-checkpoints = 2`): `~1,010–1,497 MiB`
    - Required stability headroom: `>= 512 MiB` (`ClampMoECacheMiB`)
-   - Remaining VRAM for hot MoE experts: `~2,987–3,450 MiB` (`moe-cache-mib` + `moe-cache-cpu-share = 0.98`)
-2. **Host Memory Bandwidth (Single-Channel DDR5-5600, `44.8 GB/s`):**
+   - Remaining VRAM for hot MoE experts: `~3,492–3,600 MiB` (`MOE_CACHE_MIB=3600`, `moe-cache-cpu-share = 0.98`; `7,729 / 8,151 MiB` live with `422 MiB` free at `3600 MiB`, or `~3,492–3,595 MiB` auto-clamped)
+2. **Host Memory Bandwidth (Single-Channel DDR5-5600, `44.8 GB/s`) & Anti-Thrash Tuning (`v5.1.1`):**
    - Cold MoE expert misses must either stream over PCIe or execute on CPU AVX-512.
    - Because single-channel DDR5 caps sustained host reads at `44.8 GB/s`, the residual per-token latency floor for uncached active weights is **`t_rest = 22.83 ms/tok` → `43.8 tok/s` physical roofline ceiling**.
-   - Measured peak throughput (`39.48–39.73 tok/s`) reaches **`~90–92%` of the physical roofline ceiling** while staying inside `~7.0 GiB` VRAM and `~6 GiB` active host RSS.
+   - **`llama.cpp` `2ed8d09` (PR #33698) + `LLAMA_MOE_CACHE_DIRECT_IO=1`:** Replaces the 512 MiB staging buffer with a **64 MiB** pinned ring (`-448 MiB` locked host RAM) and pipelines 8-thread `O_DIRECT` uploads for cold misses so GPU uploads stop evicting Shard 1 expert pages from the Linux page cache.
+   - **Host `zram` (`12 GiB lz4`, prio `100` > NVMe `/swap.img`):** Absorbs idle desktop/IDE/daemon anonymous memory in compressed RAM so `llama-server` heap and Shard 1 weights stay off NVMe swap during multi-hour sessions.
+   - Measured peak throughput (`39.48–39.73 tok/s`) reaches **`~90–92%` of the physical roofline ceiling** while staying inside `~7.0–7.6 GiB` VRAM and keeping active host working set resident.
 
 ---
 
