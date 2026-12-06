@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/qwen4-local/qwen4ctl/internal/archive"
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
 )
 
@@ -176,6 +177,7 @@ func TestGuard_ProjectMemorySaveAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.Memory = memory.NewStore(t.TempDir())
+	g.Archive = archive.NewStore(t.TempDir())
 	gs := httptest.NewServer(g)
 	defer gs.Close()
 
@@ -401,5 +403,51 @@ func TestGuard_ChildPortMetricsScraping(t *testing.T) {
 	}
 	if !sr.Metrics.Available || sr.Metrics.PredictedTPS != 41.25 || sr.Metrics.PromptTPS != 512.5 {
 		t.Fatalf("expected child metrics (41.25, 512.5), got %+v", sr.Metrics)
+	}
+}
+
+func TestGuard_CumulativeAndDeltaTPSTelemetry(t *testing.T) {
+	var callNum int
+	childSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		callNum++
+		if callNum == 1 {
+			// Instant gauges are 0; cumulative counters give 400/10=40 tok/s and 2000/2=1000 tok/s
+			_, _ = w.Write([]byte(
+				"llamacpp:predicted_tokens_seconds 0\n" +
+					"llamacpp:prompt_tokens_seconds 0\n" +
+					"llamacpp:tokens_predicted_total 400\n" +
+					"llamacpp:tokens_predicted_seconds_total 10\n" +
+					"llamacpp:prompt_tokens_total 2000\n" +
+					"llamacpp:prompt_tokens_seconds_total 2\n",
+			))
+			return
+		}
+		// Second scrape: +250 tokens in +5s => interval delta 50 tok/s; +1500 prompt in +1s => 1500 tok/s
+		_, _ = w.Write([]byte(
+			"llamacpp:tokens_predicted_total 650\n" +
+				"llamacpp:tokens_predicted_seconds_total 15\n" +
+				"llamacpp:prompt_tokens_total 3500\n" +
+				"llamacpp:prompt_tokens_seconds_total 3\n",
+		))
+	}))
+	defer childSrv.Close()
+
+	g, err := New(childSrv.URL, 100000, 30000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	lm1 := g.queryLlamaMetrics(context.Background(), 0)
+	if !lm1.Available || lm1.PredictedTPS != 40 || lm1.PromptTPS != 1000 {
+		t.Fatalf("scrape 1 expected (40, 1000), got %+v", lm1)
+	}
+	lm2 := g.queryLlamaMetrics(context.Background(), 0)
+	if !lm2.Available || lm2.PredictedTPS != 50 || lm2.PromptTPS != 1500 {
+		t.Fatalf("scrape 2 expected delta (50, 1500), got %+v", lm2)
 	}
 }

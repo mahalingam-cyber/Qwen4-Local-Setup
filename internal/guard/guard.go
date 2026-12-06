@@ -19,12 +19,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/qwen4-local/qwen4ctl/internal/archive"
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
 )
 
 const (
-	ToolTrimThreshold     = 12000
-	ToolTrimEdge          = 4000
+	ToolTrimThreshold     = 4000
+	ToolTrimEdge          = 1500
 	ToolTrimMarker        = "\n[...truncated by qwen4_guard...]\n"
 	LoopReminder          = "Stop repeating the same failing tool call; inspect the error and try a different approach."
 	maxLoopHistoryEntries = 256
@@ -41,6 +42,7 @@ type Guard struct {
 	Proxy             *httputil.ReverseProxy
 	Stats             *Stats
 	Memory            *memory.Store
+	Archive           *archive.Store
 	Cloud             CloudConfig
 	keepaliveInterval time.Duration
 
@@ -88,6 +90,7 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		StreamClient:      streamClient,
 		Stats:             NewStats("Qwen 4 - 35B", compactAt),
 		Memory:            memory.NewStore(""),
+		Archive:           archive.NewStore(""),
 		Cloud:             CloudConfigFromEnv(),
 		keepaliveInterval: 10 * time.Second,
 		loopHistory:       make(map[string][]string),
@@ -162,6 +165,7 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var body map[string]any
 		isStream := false
+		sseHeadersSent := false
 		guardActive := g.Stats == nil || g.Stats.IsGuardEnabled()
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
@@ -173,8 +177,22 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					isStream = true
 				}
 				if guardActive {
-					loopBroken := g.applyRulesWithHeaders(r.Context(), r.Header, body)
-					if loopBroken && g.Cloud.Enabled() && g.Cloud.OnLoop {
+					onCompacting := func() {
+						if !isStream || sseHeadersSent {
+							return
+						}
+						sseHeadersSent = true
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.Header().Set("Cache-Control", "no-cache")
+						w.Header().Set("Connection", "keep-alive")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(": compacting\n\n"))
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+					}
+					loopBroken := g.applyRulesWithHeaders(r.Context(), r.Header, body, onCompacting)
+					if loopBroken && g.Cloud.Enabled() && g.Cloud.OnLoop && !sseHeadersSent {
 						g.handleCloudEscalate(w, r, body)
 						return
 					}
@@ -187,7 +205,7 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if isStream {
-				g.handleStreamingWithKeepalive(w, r, raw)
+				g.handleStreamingWithKeepalive(w, r, raw, sseHeadersSent)
 				return
 			}
 			if guardActive && SelfHealEnabled() && body != nil {
@@ -230,8 +248,13 @@ func EstimateTokens(messages []any, tools any) int {
 	return est
 }
 
-// TrimToolOutputs middle-truncates historical role=="tool" messages (excluding last 2 messages) > 12000 chars.
+// TrimToolOutputs offloads historical role=="tool" messages (excluding last 2 messages) > 4000 chars to disk
+// and replaces inline payloads with compact recall_archive pointer stubs.
 func TrimToolOutputs(messages []any) int {
+	return trimToolOutputsWithArchive(nil, "default", messages)
+}
+
+func trimToolOutputsWithArchive(st *archive.Store, sessionID string, messages []any) int {
 	trimmed := 0
 	cutoff := len(messages) - 2
 	if cutoff < 0 {
@@ -245,7 +268,7 @@ func TrimToolOutputs(messages []any) int {
 		switch content := m["content"].(type) {
 		case string:
 			if len(content) > ToolTrimThreshold {
-				m["content"] = content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:]
+				m["content"] = offloadOrTruncate(st, sessionID, content)
 				trimmed++
 			}
 		case []any:
@@ -255,13 +278,52 @@ func TrimToolOutputs(messages []any) int {
 					continue
 				}
 				if txt, ok := part["text"].(string); ok && len(txt) > ToolTrimThreshold {
-					part["text"] = txt[:ToolTrimEdge] + ToolTrimMarker + txt[len(txt)-ToolTrimEdge:]
+					part["text"] = offloadOrTruncate(st, sessionID, txt)
 					trimmed++
 				}
 			}
 		}
 	}
 	return trimmed
+}
+
+func offloadOrTruncate(st *archive.Store, sessionID, content string) string {
+	if st != nil {
+		if ref, n, err := st.SaveToolOutput(sessionID, content); err == nil {
+			return fmt.Sprintf(
+				"[Archived verbatim to disk: ref=%s (%d chars) — call recall_archive(ref=%q) on qwen4-health MCP if exact lines are needed]",
+				ref, n, ref,
+			)
+		}
+	}
+	return content[:ToolTrimEdge] + ToolTrimMarker + content[len(content)-ToolTrimEdge:]
+}
+
+func deriveSessionID(headers http.Header, messages []any) string {
+	if headers != nil {
+		if raw := strings.TrimSpace(headers.Get("X-Session-ID")); raw != "" {
+			var clean strings.Builder
+			for i := 0; i < len(raw) && clean.Len() < 64; i++ {
+				c := raw[i]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+					clean.WriteByte(c)
+				}
+			}
+			if clean.Len() > 0 {
+				return clean.String()
+			}
+		}
+	}
+	if len(messages) == 0 {
+		return "default"
+	}
+	n := 2
+	if len(messages) < n {
+		n = len(messages)
+	}
+	raw, _ := json.Marshal(messages[:n])
+	sum := sha256.Sum256(raw)
+	return "sess_" + hex.EncodeToString(sum[:])[:16]
 }
 
 func toolCallSig(m map[string]any) string {
@@ -405,7 +467,7 @@ func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, erro
 		"messages": []map[string]any{
 			{
 				"role":    "system",
-				"content": "Summarize the earlier coding conversation concisely. Preserve file paths, symbols, decisions, errors, and test results. Do not invent facts.",
+				"content": "Compress the earlier coding conversation into a structured Binding-State Seed with sections: Goal, Constraints, Key Decisions, Rejected Approaches, and File Paths. Preserve exact file paths, symbol names, errors, and test results. Do not invent facts.",
 			},
 			{"role": "user", "content": blob},
 		},
@@ -447,10 +509,10 @@ func (g *Guard) summarizeMiddle(ctx context.Context, middle []any) (string, erro
 
 // ApplyRules mutates the /v1/chat/completions payload in place according to all Qwen4 Guard rules.
 func (g *Guard) ApplyRules(ctx context.Context, body map[string]any) {
-	g.applyRulesWithHeaders(ctx, nil, body)
+	g.applyRulesWithHeaders(ctx, nil, body, nil)
 }
 
-func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, body map[string]any) bool {
+func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, body map[string]any, onCompacting func()) bool {
 	model, _ := body["model"].(string)
 	if !IsQwen4Model(model) {
 		if g.Stats != nil {
@@ -471,8 +533,9 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 
 	if rawMsgs, ok := body["messages"].([]any); ok {
 		messages = rawMsgs
-		if n := TrimToolOutputs(messages); n > 0 && g.Stats != nil {
-			g.Stats.IncToolTrims(n, fmt.Sprintf("trimmed %d oversized tool output(s)", n))
+		sessionID := deriveSessionID(headers, messages)
+		if n := trimToolOutputsWithArchive(g.Archive, sessionID, messages); n > 0 && g.Stats != nil {
+			g.Stats.IncToolTrims(n, fmt.Sprintf("offloaded/trimmed %d oversized tool output(s)", n))
 		}
 		messages, loopBroken = g.checkAndBreakLoop(messages)
 		body["messages"] = messages
@@ -512,6 +575,14 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 		if est > compactAt && nonSysCount >= 6 {
 			middle := messages[idx : len(messages)-4]
 			tail := messages[len(messages)-4:]
+			if g.Archive != nil {
+				if err := g.Archive.AppendTurns(sessionID, middle); err != nil {
+					log.Printf("[guard] archive append error: %v", err)
+				}
+			}
+			if onCompacting != nil {
+				onCompacting()
+			}
 			summary, err := g.summarizeMiddle(ctx, middle)
 			if err != nil {
 				log.Printf("[guard] compaction upstream error: %v", err)
@@ -521,17 +592,21 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 						log.Printf("[guard] project memory save error: %v", err)
 					}
 				}
+				seedContent := fmt.Sprintf(
+					"[Context Compacted Summary] (Binding-State Seed)\nsession_id: %s\narchived_turns: %d (lossless verbatim turns stored on disk; call recall_archive(session_id=%q, query=\"...\") on qwen4-health MCP if exact lines are needed)\n\n%s",
+					sessionID, len(middle), sessionID, summary,
+				)
 				compacted := make([]any, 0, len(sysPrefix)+2+len(tail))
 				compacted = append(compacted, sysPrefix...)
 				compacted = append(compacted,
-					map[string]any{"role": "user", "content": "[Context Compacted Summary]\n" + summary},
-					map[string]any{"role": "assistant", "content": "Understood. I have the compacted context summary and will continue from the latest messages."},
+					map[string]any{"role": "user", "content": seedContent},
+					map[string]any{"role": "assistant", "content": "Understood. I have the Binding-State Seed and will continue from the latest messages, using recall_archive on qwen4-health MCP if verbatim earlier lines are needed."},
 				)
 				compacted = append(compacted, tail...)
 				newEst := EstimateTokens(compacted, tools)
-				log.Printf("[guard] compacted ~%d -> ~%d tokens", est, newEst)
+				log.Printf("[guard] compacted ~%d -> ~%d tokens (session=%s)", est, newEst, sessionID)
 				if g.Stats != nil {
-					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens", est, newEst))
+					g.Stats.IncCompactions(fmt.Sprintf("compacted ~%d -> ~%d tokens (session=%s)", est, newEst, sessionID))
 				}
 				messages = compacted
 				body["messages"] = messages
@@ -644,14 +719,16 @@ func injectRestoredMemory(messages []any, summary string) []any {
 	return messages
 }
 
-func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Request, rawReq []byte) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
+func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Request, rawReq []byte, sseHeadersSent bool) {
 	flusher, _ := w.(http.Flusher)
-	if flusher != nil {
-		flusher.Flush()
+	if !sseHeadersSent {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.WriteHeader(http.StatusOK)
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 
 	upCtx, upCancel := context.WithCancel(r.Context())

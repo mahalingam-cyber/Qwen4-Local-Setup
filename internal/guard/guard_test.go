@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/qwen4-local/qwen4ctl/internal/archive"
 )
 
 type mockUpstream struct {
@@ -153,17 +156,20 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 	m, up := newMockUpstream()
 	defer up.Close()
 
-	g, _ := New(up.URL, 65000, 42000)
+	g, _ := New(up.URL, 100000, 42000)
+	g.Archive = archive.NewStore(t.TempDir())
+	defer g.Close()
 	gs := httptest.NewServer(g)
 	defer gs.Close()
 
-	// Historical tool truncation + tool-turn sampling
+	// Historical tool offload (>4000 chars) + tool-turn sampling
+	toolPayload := "UNIQUE_TOOL_MARKER\n" + strings.Repeat("A", 5000)
 	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":       "Qwen 4 - 35B",
 		"temperature": 0.7,
 		"messages": []map[string]any{
 			{"role": "user", "content": "run"},
-			{"role": "tool", "content": strings.Repeat("A", 15000)},
+			{"role": "tool", "content": toolPayload},
 			{"role": "assistant", "content": "next"},
 			{"role": "tool", "content": strings.Repeat("B", 200)},
 		},
@@ -173,14 +179,18 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 	}
 	msgs := m.captured[0]["messages"].([]any)
 	oldTool := msgs[1].(map[string]any)["content"].(string)
-	if !strings.Contains(oldTool, ToolTrimMarker) || len(oldTool) >= 9000 {
-		t.Fatalf("tool output not trimmed properly: len=%d", len(oldTool))
+	if !strings.Contains(oldTool, "[Archived verbatim to disk: ref=") || len(oldTool) >= 500 {
+		t.Fatalf("tool output not offloaded properly: %q", oldTool)
+	}
+	recalled, err := g.Archive.Recall("", "UNIQUE_TOOL_MARKER", "", 12000)
+	if err != nil || !strings.Contains(recalled, "UNIQUE_TOOL_MARKER") {
+		t.Fatalf("expected verbatim tool output in archive, got %q err=%v", recalled, err)
 	}
 	if m.captured[0]["temperature"] != 0.2 || m.captured[0]["min_p"] != 0.05 {
 		t.Fatalf("expected tool sampling (0.2, 0.05), got (%v, %v)", m.captured[0]["temperature"], m.captured[0]["min_p"])
 	}
 
-	// Auto-compaction > 42K
+	// Auto-compaction > 42K (streaming emits : compacting and archives middle turns verbatim)
 	m.captured = nil
 	bigMsgs := []map[string]any{{"role": "system", "content": "sys"}}
 	for i := 0; i < 6; i++ {
@@ -188,18 +198,26 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 		if i%2 == 1 {
 			role = "assistant"
 		}
-		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 28000)})
+		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": fmt.Sprintf("TURN_%d_", i) + strings.Repeat("Z", 28000)})
 	}
-	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+	st, rawStream := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
+		"stream":   true,
 		"messages": bigMsgs,
 	})
 	if st != 200 || len(m.captured) != 2 {
 		t.Fatalf("expected compaction + main call (2), got status=%d count=%d", st, len(m.captured))
 	}
+	if !strings.Contains(string(rawStream), ": compacting") {
+		t.Fatalf("expected : compacting SSE keepalive during streaming compaction, got %q", string(rawStream))
+	}
 	compMsg := m.captured[1]["messages"].([]any)[1].(map[string]any)["content"].(string)
-	if !strings.Contains(compMsg, "[Context Compacted Summary]") {
-		t.Fatalf("expected compacted summary, got %q", compMsg)
+	if !strings.Contains(compMsg, "[Context Compacted Summary]") || !strings.Contains(compMsg, "Binding-State Seed") {
+		t.Fatalf("expected compacted Binding-State Seed summary, got %q", compMsg)
+	}
+	archivedTurns, err := g.Archive.Recall("", "TURN_0_", "", 12000)
+	if err != nil || !strings.Contains(archivedTurns, "TURN_0_") {
+		t.Fatalf("expected dropped turn archived verbatim, got %q err=%v", archivedTurns, err)
 	}
 
 	// 3-strike loop breaker

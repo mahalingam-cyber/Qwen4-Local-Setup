@@ -23,9 +23,11 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 	for _, want := range []string{
 		"[Qwen 4 - 35B]",
 		"load-on-startup = true",
-		"ctx-size = 65000",
+		"ctx-size = 100000",
+		"ctx-checkpoints = 2",
 		"moe-cache-mib = 3450",
-		"moe-cache-cpu-share = 0.95",
+		"moe-cache-cpu-share = 0.98",
+		"cache-ram = 512",
 		"load-mode = mmap",
 		"lazy-mode = on",
 		"override-tensor = per_layer_token_embd=CPU",

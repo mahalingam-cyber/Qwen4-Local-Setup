@@ -96,8 +96,8 @@ func TestResolveMMProj_DefaultVisionAndOptOut(t *testing.T) {
 	if !cfg.Vision {
 		t.Fatalf("expected Vision to default to true")
 	}
-	if cfg.GuardCompactAt != 42000 {
-		t.Fatalf("expected GuardCompactAt default 42000, got %d", cfg.GuardCompactAt)
+	if cfg.GuardCompactAt != 30000 {
+		t.Fatalf("expected GuardCompactAt default 30000, got %d", cfg.GuardCompactAt)
 	}
 	if got := ResolveMMProj(&cfg); got != mm {
 		t.Fatalf("expected %q when Vision=true, got %q", mm, got)

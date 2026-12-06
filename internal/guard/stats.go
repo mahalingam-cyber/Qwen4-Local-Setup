@@ -46,6 +46,13 @@ type Stats struct {
 	lastTTFTMs        float64
 	events            []GuardEvent
 
+	prevPredTotal         float64
+	prevPredSecTotal      float64
+	prevPromptTotal       float64
+	prevPromptSecTotal    float64
+	lastIntervalPredTPS   float64
+	lastIntervalPromptTPS float64
+
 	teleMu       sync.RWMutex
 	gpu          GPUStatus
 	memory       MemoryStatus
@@ -622,15 +629,84 @@ func (g *Guard) fetchLlamaMetrics(ctx context.Context, target string) LlamaMetri
 		return LlamaMetrics{Available: false}
 	}
 	text := string(body)
+	rawPredTPS := parsePromValue(text, "llamacpp:predicted_tokens_seconds")
+	rawPromptTPS := parsePromValue(text, "llamacpp:prompt_tokens_seconds")
+	predTotal := parsePromValue(text, "llamacpp:tokens_predicted_total")
+	predSecTotal := parsePromValue(text, "llamacpp:tokens_predicted_seconds_total")
+	promptTotal := parsePromValue(text, "llamacpp:prompt_tokens_total")
+	promptSecTotal := parsePromValue(text, "llamacpp:prompt_tokens_seconds_total")
+
+	predTPS, promptTPS := g.Stats.DeriveTPS(rawPredTPS, rawPromptTPS, predTotal, predSecTotal, promptTotal, promptSecTotal)
 	lm := LlamaMetrics{
 		Available:    true,
-		PredictedTPS: parsePromValue(text, "llamacpp:predicted_tokens_seconds"),
-		PromptTPS:    parsePromValue(text, "llamacpp:prompt_tokens_seconds"),
+		PredictedTPS: predTPS,
+		PromptTPS:    promptTPS,
 	}
 	if g.Stats != nil && (lm.PredictedTPS > 0 || lm.PromptTPS > 0) {
 		g.Stats.RecordPerf(lm.PredictedTPS, lm.PromptTPS, 0)
 	}
 	return lm
+}
+
+// DeriveTPS falls back to cumulative and per-interval delta TPS when instant gauges are 0.
+func (s *Stats) DeriveTPS(predTPS, promptTPS, predTotal, predSecTotal, promptTotal, promptSecTotal float64) (float64, float64) {
+	if s == nil {
+		if predTPS == 0 && predTotal > 0 && predSecTotal > 0 {
+			predTPS = predTotal / predSecTotal
+		}
+		if promptTPS == 0 && promptTotal > 0 && promptSecTotal > 0 {
+			promptTPS = promptTotal / promptSecTotal
+		}
+		return predTPS, promptTPS
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if predTotal < s.prevPredTotal || predSecTotal < s.prevPredSecTotal {
+		s.prevPredTotal = 0
+		s.prevPredSecTotal = 0
+		s.lastIntervalPredTPS = 0
+	}
+	if predTotal > s.prevPredTotal && predSecTotal > s.prevPredSecTotal {
+		dt := predTotal - s.prevPredTotal
+		ds := predSecTotal - s.prevPredSecTotal
+		if ds > 0 {
+			s.lastIntervalPredTPS = dt / ds
+		}
+		s.prevPredTotal = predTotal
+		s.prevPredSecTotal = predSecTotal
+	}
+
+	if promptTotal < s.prevPromptTotal || promptSecTotal < s.prevPromptSecTotal {
+		s.prevPromptTotal = 0
+		s.prevPromptSecTotal = 0
+		s.lastIntervalPromptTPS = 0
+	}
+	if promptTotal > s.prevPromptTotal && promptSecTotal > s.prevPromptSecTotal {
+		dt := promptTotal - s.prevPromptTotal
+		ds := promptSecTotal - s.prevPromptSecTotal
+		if ds > 0 {
+			s.lastIntervalPromptTPS = dt / ds
+		}
+		s.prevPromptTotal = promptTotal
+		s.prevPromptSecTotal = promptSecTotal
+	}
+
+	if predTPS == 0 {
+		if s.lastIntervalPredTPS > 0 {
+			predTPS = s.lastIntervalPredTPS
+		} else if predTotal > 0 && predSecTotal > 0 {
+			predTPS = predTotal / predSecTotal
+		}
+	}
+	if promptTPS == 0 {
+		if s.lastIntervalPromptTPS > 0 {
+			promptTPS = s.lastIntervalPromptTPS
+		} else if promptTotal > 0 && promptSecTotal > 0 {
+			promptTPS = promptTotal / promptSecTotal
+		}
+	}
+	return predTPS, promptTPS
 }
 
 func extractChildPort(args []string) int {
@@ -693,10 +769,16 @@ func (g *Guard) queryRouterModels(ctx context.Context) ([]ModelStatus, int) {
 	return out, childPort
 }
 
-func parsePromValue(text, prefix string) float64 {
+func parsePromValue(text, metric string) float64 {
 	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(line, "#") || !strings.HasPrefix(line, prefix) {
+		if strings.HasPrefix(line, "#") || !strings.HasPrefix(line, metric) {
 			continue
+		}
+		if len(line) > len(metric) {
+			next := line[len(metric)]
+			if next != ' ' && next != '\t' && next != '{' {
+				continue
+			}
 		}
 		fields := strings.Fields(line)
 		if len(fields) >= 2 {

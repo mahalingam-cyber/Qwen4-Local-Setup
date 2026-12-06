@@ -65,27 +65,71 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 						"properties": map[string]any{},
 					},
 				},
+				{
+					"name":        "recall_archive",
+					"description": "Retrieve verbatim archived tool outputs or compacted conversation turns from ~/.cache/qwen4-archive.",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query":      map[string]any{"type": "string", "description": "Keyword or phrase to search across archived tool outputs and compacted turns."},
+							"ref":        map[string]any{"type": "string", "description": "Exact tool archive reference ID from an [Archived verbatim to disk: ref=...] stub."},
+							"session_id": map[string]any{"type": "string", "description": "Optional session_id to scope the lookup."},
+							"max_chars":  map[string]any{"type": "integer", "description": "Maximum characters to return (default and max 12000)."},
+						},
+					},
+				},
 			},
 		}, nil)
 	case "tools/call":
 		var p struct {
-			Name string `json:"name"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
 		if len(req.Params) > 0 {
 			_ = json.Unmarshal(req.Params, &p)
 		}
-		if p.Name != "get_runtime_health" {
+		switch p.Name {
+		case "get_runtime_health":
+			status := g.buildStatusResponse(r.Context())
+			raw, _ := json.MarshalIndent(status, "", "  ")
+			writeRPC(w, req.ID, map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": string(raw)},
+				},
+				"isError": false,
+			}, nil)
+		case "recall_archive":
+			var a struct {
+				Query     string `json:"query"`
+				Ref       string `json:"ref"`
+				SessionID string `json:"session_id"`
+				MaxChars  int    `json:"max_chars"`
+			}
+			if len(p.Arguments) > 0 {
+				_ = json.Unmarshal(p.Arguments, &a)
+			}
+			if g.Archive == nil {
+				writeRPC(w, req.ID, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "archive store unavailable"}},
+					"isError": true,
+				}, nil)
+				return
+			}
+			txt, err := g.Archive.Recall(a.Ref, a.Query, a.SessionID, a.MaxChars)
+			if err != nil {
+				writeRPC(w, req.ID, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+					"isError": true,
+				}, nil)
+				return
+			}
+			writeRPC(w, req.ID, map[string]any{
+				"content": []map[string]any{{"type": "text", "text": txt}},
+				"isError": false,
+			}, nil)
+		default:
 			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool: " + p.Name})
-			return
 		}
-		status := g.buildStatusResponse(r.Context())
-		raw, _ := json.MarshalIndent(status, "", "  ")
-		writeRPC(w, req.ID, map[string]any{
-			"content": []map[string]any{
-				{"type": "text", "text": string(raw)},
-			},
-			"isError": false,
-		}, nil)
 	default:
 		writeRPC(w, req.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method})
 	}

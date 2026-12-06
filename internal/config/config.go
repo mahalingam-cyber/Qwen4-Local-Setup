@@ -54,7 +54,6 @@ type Config struct {
 	OverrideTensor   string
 
 	CachePrompt  bool
-	CacheReuse   int
 	CacheRAMMiB  int
 	ContBatching bool
 	OpOffload    bool
@@ -118,7 +117,7 @@ func DefaultConfig() Config {
 		temp = envStr("QWEN4_TEMP", "0.6")
 	}
 
-	compactAt := envInt("COMPACT_AT", 42000)
+	compactAt := envInt("COMPACT_AT", 30000)
 
 	return Config{
 		HomeDir:        home,
@@ -147,7 +146,7 @@ func DefaultConfig() Config {
 		LogFile:        os.Getenv("LOG_FILE"),
 		Metrics:        envBool("METRICS", true),
 
-		Ctx:              envInt("CTX", 65000),
+		Ctx:              envInt("CTX", 100000),
 		Threads:          envInt("THREADS", 6),
 		ThreadsBatch:     envInt("THREADS_BATCH", 12),
 		Batch:            envInt("BATCH", 2048),
@@ -155,19 +154,18 @@ func DefaultConfig() Config {
 		KVTypeK:          envStr("KV_TYPE_K", "q8_0"),
 		KVTypeV:          envStr("KV_TYPE_V", "q4_0"),
 		KVUnified:        envBool("KV_UNIFIED", true),
-		CtxCheckpoints:   envInt("CTX_CHECKPOINTS", 16),
+		CtxCheckpoints:   envInt("CTX_CHECKPOINTS", 2),
 		NGL:              envInt("NGL", 99),
 		CPUMoE:           envBool("CPU_MOE", true),
 		NCpuMoE:          os.Getenv("N_CPU_MOE"),
 		MoECacheMiB:      envInt("MOE_CACHE_MIB", 3450),
-		MoECacheCPUShare: envStr("MOE_CACHE_CPU_SHARE", "0.95"),
+		MoECacheCPUShare: envStr("MOE_CACHE_CPU_SHARE", "0.98"),
 		LazyEngram:       envBool("LAZY_ENGRAM", true),
 		EngramCPU:        envBool("ENGRAM_CPU", true),
 		OverrideTensor:   os.Getenv("OVERRIDE_TENSOR"),
 
 		CachePrompt:  envBool("CACHE_PROMPT", true),
-		CacheReuse:   envInt("CACHE_REUSE", 256),
-		CacheRAMMiB:  envInt("CACHE_RAM_MIB", 1536),
+		CacheRAMMiB:  envInt("CACHE_RAM_MIB", 512),
 		ContBatching: envBool("CONT_BATCHING", true),
 		OpOffload:    envBool("OP_OFFLOAD", true),
 		Poll:         envInt("POLL", 100),

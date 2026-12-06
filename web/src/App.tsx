@@ -244,7 +244,7 @@ export default function App() {
   const [pingText, setPingText] = useState("");
   const [pingBusy, setPingBusy] = useState(false);
 
-  const [compactInput, setCompactInput] = useState(42000);
+  const [compactInput, setCompactInput] = useState(30000);
   const [switchStatus, setSwitchStatus] = useState("");
   const [evFilter, setEvFilter] = useState("all");
 
@@ -762,10 +762,10 @@ export default function App() {
             />
             <RadialGauge
               label="Context Depth"
-              valueText={`${(g?.last_prompt_tokens || 0).toLocaleString()} / 65,000`}
-              subText={`compact @ ${(g?.compact_at || 42000).toLocaleString()}`}
-              centerText={`${Math.min(100, ((g?.last_prompt_tokens || 0) / 65000) * 100).toFixed(0)}%`}
-              pct={((g?.last_prompt_tokens || 0) / 65000) * 100}
+              valueText={`${(g?.last_prompt_tokens || 0).toLocaleString()} / 100,000`}
+              subText={`compact @ ${(g?.compact_at || 30000).toLocaleString()}`}
+              centerText={`${Math.min(100, ((g?.last_prompt_tokens || 0) / 100000) * 100).toFixed(0)}%`}
+              pct={((g?.last_prompt_tokens || 0) / 100000) * 100}
               strokeColor={theme.accent}
               trackColor={trackColor}
               icon={<Database className="h-3.5 w-3.5" />}
