@@ -75,9 +75,10 @@ type Config struct {
 	RepeatPenalty   string
 	PresencePenalty string
 	DryMultiplier   string
-	ReasoningFormat string
-	ReasoningBudget int
-	NPredict        int
+	ReasoningFormat   string
+	ReasoningBudget   int
+	ReasoningPreserve bool
+	NPredict          int
 	SmallSpecType   string
 
 	CUDAArch         string
@@ -117,6 +118,8 @@ func DefaultConfig() Config {
 		temp = envStr("QWEN4_TEMP", "0.6")
 	}
 
+	compactAt := envInt("COMPACT_AT", 42000)
+
 	return Config{
 		HomeDir:        home,
 		ScriptDir:      scriptDir,
@@ -137,7 +140,7 @@ func DefaultConfig() Config {
 		Port:           envInt("PORT", 4026),
 		Guard:          envBool("GUARD", true),
 		UpstreamPort:   envInt("UPSTREAM_PORT", 4027),
-		GuardCompactAt: envInt("GUARD_COMPACT_AT", 42000),
+		GuardCompactAt: envInt("GUARD_COMPACT_AT", compactAt),
 		APIKey:         os.Getenv("QWEN4_API_KEY"),
 		Parallel:       envInt("PARALLEL", 1),
 		Timeout:        envInt("TIMEOUT", 600),
@@ -172,7 +175,7 @@ func DefaultConfig() Config {
 		CPUMaskBatch: envStr("CPU_MASK_BATCH", "0xFFFF"),
 		CPUStrict:    envInt("CPU_STRICT", 1),
 
-		Vision:        envBool("VISION", true),
+		Vision:        envBool("VISION", false),
 		MMProj:        os.Getenv("MMPROJ"),
 		MMProjOffload: envBool("MMPROJ_OFFLOAD", false),
 		IncludeVision: envBool("INCLUDE_VISION", false),
@@ -184,8 +187,9 @@ func DefaultConfig() Config {
 		RepeatPenalty:   envStr("REPEAT_PENALTY", "1.0"),
 		PresencePenalty: envStr("PRESENCE_PENALTY", "0.0"),
 		DryMultiplier:   envStr("DRY_MULTIPLIER", "0.0"),
-		ReasoningFormat: envStr("REASONING_FORMAT", "auto"),
-		ReasoningBudget: envInt("REASONING_BUDGET", 8196),
+		ReasoningFormat:   envStr("REASONING_FORMAT", "auto"),
+		ReasoningBudget:   envInt("REASONING_BUDGET", 8196),
+		ReasoningPreserve: envBool("REASONING_PRESERVE", false),
 		NPredict:        envInt("N_PREDICT", 24576),
 		SmallSpecType:   envStr("SMALL_SPEC_TYPE", "ngram-mod"),
 

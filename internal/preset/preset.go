@@ -111,6 +111,9 @@ func BuildModelsINI(cfg config.Config, mmproj string) (string, []string) {
 	}
 	fmt.Fprintf(&b, "reasoning-format = %s\n", cfg.ReasoningFormat)
 	fmt.Fprintf(&b, "reasoning-budget = %d\n", cfg.ReasoningBudget)
+	if !cfg.ReasoningPreserve {
+		b.WriteString("no-reasoning-preserve = true\n")
+	}
 	fmt.Fprintf(&b, "n-predict = %d\n", cfg.NPredict)
 
 	smallModels := []struct {
@@ -124,7 +127,7 @@ func BuildModelsINI(cfg config.Config, mmproj string) (string, []string) {
 	for _, sm := range smallModels {
 		p := filepath.Join(cfg.ModelsGuffDir, sm.File)
 		if _, err := os.Stat(p); err == nil {
-			writeSmallSection(&b, sm.Name, p, cfg.CPUMask, cfg.SmallSpecType)
+			writeSmallSection(&b, sm.Name, p, cfg.CPUMask, cfg.SmallSpecType, cfg.ReasoningPreserve)
 			extras = append(extras, sm.Name)
 		}
 	}
@@ -132,7 +135,7 @@ func BuildModelsINI(cfg config.Config, mmproj string) (string, []string) {
 	return b.String(), extras
 }
 
-func writeSmallSection(b *strings.Builder, name, ggufPath, cpuMask, spec string) {
+func writeSmallSection(b *strings.Builder, name, ggufPath, cpuMask, spec string, reasoningPreserve bool) {
 	fmt.Fprintf(b, "\n[%s]\n", name)
 	b.WriteString("load-on-startup = false\n")
 	fmt.Fprintf(b, "model = %s\n", ggufPath)
@@ -159,6 +162,9 @@ func writeSmallSection(b *strings.Builder, name, ggufPath, cpuMask, spec string)
 	b.WriteString("cache-reuse = 256\n")
 	b.WriteString("cache-ram = 1024\n")
 	b.WriteString("reasoning-format = auto\n")
+	if !reasoningPreserve {
+		b.WriteString("no-reasoning-preserve = true\n")
+	}
 	b.WriteString("n-predict = -1\n")
 	if spec != "" {
 		fmt.Fprintf(b, "spec-type = %s\n", spec)

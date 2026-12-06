@@ -1,6 +1,8 @@
 package hardware
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/qwen4-local/qwen4ctl/internal/config"
@@ -78,5 +80,36 @@ func TestIsProtectedDesktopProc(t *testing.T) {
 		if IsProtectedDesktopProc(p) {
 			t.Errorf("did not expect %q to be protected", p)
 		}
+	}
+}
+
+func TestResolveMMProj_OptInVision(t *testing.T) {
+	tmp := t.TempDir()
+	mm := filepath.Join(tmp, "mmproj-BF16.gguf")
+	if err := os.WriteFile(mm, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("VISION", "")
+	cfg := config.DefaultConfig()
+	cfg.ModelDir = tmp
+	if cfg.Vision {
+		t.Fatalf("expected Vision to default to false")
+	}
+	if cfg.GuardCompactAt != 42000 {
+		t.Fatalf("expected GuardCompactAt default 42000, got %d", cfg.GuardCompactAt)
+	}
+	if got := ResolveMMProj(&cfg); got != "" {
+		t.Fatalf("expected empty mmproj when Vision=false, got %q", got)
+	}
+
+	t.Setenv("VISION", "1")
+	cfgOn := config.DefaultConfig()
+	cfgOn.ModelDir = tmp
+	if !cfgOn.Vision {
+		t.Fatalf("expected Vision=true when VISION=1")
+	}
+	if got := ResolveMMProj(&cfgOn); got != mm {
+		t.Fatalf("expected %q when VISION=1, got %q", mm, got)
 	}
 }

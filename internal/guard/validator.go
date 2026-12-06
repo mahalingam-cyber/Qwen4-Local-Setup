@@ -84,6 +84,9 @@ func (g *Guard) handleNonStreamingWithSelfHeal(w http.ResponseWriter, r *http.Re
 			respBytes = healed
 		}
 	}
+	if resp.StatusCode == http.StatusOK && bytes.Contains(respBytes, []byte(`"prompt_tokens"`)) {
+		g.recordUsagePromptTokens(respBytes)
+	}
 
 	copyHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")

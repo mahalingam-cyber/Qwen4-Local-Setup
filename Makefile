@@ -1,11 +1,14 @@
 BINARY := qwen4ctl
 PKG := ./cmd/qwen4ctl
 
-.PHONY: all build test vet clean
+.PHONY: all ui build test vet clean
 
 all: vet test build
 
-build:
+ui:
+	cd web && npm install && npm run build
+
+build: ui
 	go build -o $(BINARY) $(PKG)
 
 test:

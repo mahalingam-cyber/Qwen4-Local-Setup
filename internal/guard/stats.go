@@ -1,12 +1,16 @@
 package guard
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +40,21 @@ type Stats struct {
 	loopBreaks        uint64
 	validationRetries uint64
 	cloudEscalations  uint64
+	lastDecodeTPS     float64
+	peakDecodeTPS     float64
+	lastPromptTPS     float64
+	lastTTFTMs        float64
 	events            []GuardEvent
+
+	teleMu       sync.RWMutex
+	gpu          GPUStatus
+	memory       MemoryStatus
+	cpu          CPUStatus
+	prevCPUTotal uint64
+	prevCPUIdle  uint64
+	prevPerCore  map[int]cpuSample
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 }
 
 // StatsSnapshot is a JSON-serializable point-in-time copy of Stats.
@@ -53,21 +71,30 @@ type StatsSnapshot struct {
 	LoopBreaks        uint64       `json:"loop_breaks"`
 	ValidationRetries uint64       `json:"validation_retries"`
 	CloudEscalations  uint64       `json:"cloud_escalations"`
+	LastDecodeTPS     float64      `json:"last_decode_tps"`
+	PeakDecodeTPS     float64      `json:"peak_decode_tps"`
+	LastPromptTPS     float64      `json:"last_prompt_tps"`
+	LastTTFTMs        float64      `json:"last_ttft_ms"`
 	Events            []GuardEvent `json:"events"`
 }
 
-// NewStats initializes a thread-safe Stats store.
+// NewStats initializes a thread-safe Stats store and starts the 1 Hz telemetry sampler.
 func NewStats(activeModel string, compactAt int) *Stats {
 	if activeModel == "" {
 		activeModel = "Qwen 4 - 35B"
 	}
-	return &Stats{
+	s := &Stats{
 		startedAt:    time.Now(),
 		guardEnabled: true,
 		activeModel:  activeModel,
 		compactAt:    clampCompactAt(compactAt),
 		events:       make([]GuardEvent, 0, maxGuardEvents),
+		prevPerCore:  make(map[int]cpuSample),
+		stopCh:       make(chan struct{}),
 	}
+	s.sampleTelemetry(context.Background())
+	go s.runTelemetrySampler()
+	return s
 }
 
 func clampCompactAt(v int) int {
@@ -92,6 +119,32 @@ func (s *Stats) GetCompactAt() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.compactAt
+}
+
+// SetCompactAt clamps and updates the auto-compaction token threshold.
+func (s *Stats) SetCompactAt(v int) int {
+	s.mu.Lock()
+	s.compactAt = clampCompactAt(v)
+	res := s.compactAt
+	s.mu.Unlock()
+	return res
+}
+
+// SetLastPromptTokens updates lastPromptTokens from upstream usage.prompt_tokens when available.
+func (s *Stats) SetLastPromptTokens(tokens int) {
+	if tokens <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.lastPromptTokens = tokens
+	s.mu.Unlock()
+}
+
+// GetActiveModel returns the current active model name.
+func (s *Stats) GetActiveModel() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeModel
 }
 
 // SetConfig updates guard_enabled and/or compact_at (clamped to 16000..60000).
@@ -144,6 +197,24 @@ func (s *Stats) RecordRequest(model string, estTokens int) {
 	}
 	if estTokens > 0 {
 		s.lastPromptTokens = estTokens
+	}
+	s.mu.Unlock()
+}
+
+// RecordPerf updates last/peak decode TPS, last prompt TPS, and last TTFT ms.
+func (s *Stats) RecordPerf(decodeTPS, promptTPS, ttftMs float64) {
+	s.mu.Lock()
+	if decodeTPS > 0 {
+		s.lastDecodeTPS = decodeTPS
+		if decodeTPS > s.peakDecodeTPS {
+			s.peakDecodeTPS = decodeTPS
+		}
+	}
+	if promptTPS > 0 {
+		s.lastPromptTPS = promptTPS
+	}
+	if ttftMs > 0 {
+		s.lastTTFTMs = ttftMs
 	}
 	s.mu.Unlock()
 }
@@ -214,26 +285,51 @@ func (s *Stats) snapshotLocked() StatsSnapshot {
 		LoopBreaks:        s.loopBreaks,
 		ValidationRetries: s.validationRetries,
 		CloudEscalations:  s.cloudEscalations,
+		LastDecodeTPS:     s.lastDecodeTPS,
+		PeakDecodeTPS:     s.peakDecodeTPS,
+		LastPromptTPS:     s.lastPromptTPS,
+		LastTTFTMs:        s.lastTTFTMs,
 		Events:            evCopy,
 	}
 }
 
 // GPUStatus holds live nvidia-smi metrics for /api/guard/status.
 type GPUStatus struct {
-	Available  bool    `json:"available"`
-	Name       string  `json:"name,omitempty"`
-	VRAMUsed   int     `json:"vram_used_mib"`
-	VRAMTotal  int     `json:"vram_total_mib"`
-	UtilPct    int     `json:"gpu_util_pct"`
-	TempC      float64 `json:"temp_c"`
-	PowerW     float64 `json:"power_w"`
-	SMClockMHz int     `json:"sm_clock_mhz"`
+	Available   bool    `json:"available"`
+	Name        string  `json:"name,omitempty"`
+	VRAMUsed    int     `json:"vram_used_mib"`
+	VRAMTotal   int     `json:"vram_total_mib"`
+	UtilPct     int     `json:"gpu_util_pct"`
+	TempC       float64 `json:"temp_c"`
+	PowerW      float64 `json:"power_w"`
+	PowerLimitW float64 `json:"power_limit_w"`
+	SMClockMHz  int     `json:"sm_clock_mhz"`
+	PState      string  `json:"pstate,omitempty"`
 }
 
-// MemoryStatus holds live /proc/meminfo metrics for /api/guard/status.
+// MemoryStatus holds live /proc/meminfo and vm.swappiness metrics for /api/guard/status.
 type MemoryStatus struct {
+	MemTotalMiB     int `json:"mem_total_mib"`
+	MemUsedMiB      int `json:"mem_used_mib"`
 	MemAvailableMiB int `json:"mem_available_mib"`
+	SwapTotalMiB    int `json:"swap_total_mib"`
 	SwapUsedMiB     int `json:"swap_used_mib"`
+	Swappiness      int `json:"swappiness"`
+}
+
+// CPUStatus holds live CPU utilization, per-core loads, governor, core count, and thread mask.
+type CPUStatus struct {
+	CPUPercent  float64   `json:"cpu_percent"`
+	PerCoreCPU  []float64 `json:"per_core_cpu"`
+	CPUGovernor string    `json:"cpu_governor"`
+	CPUCores    int       `json:"cpu_cores"`
+	ThreadMask  string    `json:"thread_mask,omitempty"`
+}
+
+// ModelStatus represents a router model's load state from upstream /v1/models.
+type ModelStatus struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
 }
 
 // LlamaMetrics holds live tok/s metrics from upstream llama-server /metrics.
@@ -248,7 +344,9 @@ type StatusResponse struct {
 	Guard   StatsSnapshot `json:"guard"`
 	GPU     GPUStatus     `json:"gpu"`
 	Memory  MemoryStatus  `json:"memory"`
+	CPU     CPUStatus     `json:"cpu"`
 	Metrics LlamaMetrics  `json:"metrics"`
+	Models  []ModelStatus `json:"models"`
 }
 
 func queryGPUStatus(ctx context.Context) GPUStatus {
@@ -257,7 +355,7 @@ func queryGPUStatus(ctx context.Context) GPUStatus {
 	out, err := exec.CommandContext(
 		qctx,
 		"nvidia-smi",
-		"--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,clocks.sm",
+		"--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,clocks.sm,pstate,power.limit",
 		"--format=csv,noheader,nounits",
 	).Output()
 	if err != nil {
@@ -265,7 +363,7 @@ func queryGPUStatus(ctx context.Context) GPUStatus {
 	}
 	line := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
 	parts := strings.Split(line, ",")
-	if len(parts) < 7 {
+	if len(parts) < 9 {
 		return GPUStatus{Available: false}
 	}
 	atoi := func(s string) int {
@@ -277,23 +375,25 @@ func queryGPUStatus(ctx context.Context) GPUStatus {
 		return v
 	}
 	return GPUStatus{
-		Available:  true,
-		Name:       strings.TrimSpace(parts[0]),
-		VRAMUsed:   atoi(parts[1]),
-		VRAMTotal:  atoi(parts[2]),
-		UtilPct:    atoi(parts[3]),
-		TempC:      atof(parts[4]),
-		PowerW:     atof(parts[5]),
-		SMClockMHz: atoi(parts[6]),
+		Available:   true,
+		Name:        strings.TrimSpace(parts[0]),
+		VRAMUsed:    atoi(parts[1]),
+		VRAMTotal:   atoi(parts[2]),
+		UtilPct:     atoi(parts[3]),
+		TempC:       atof(parts[4]),
+		PowerW:      atof(parts[5]),
+		SMClockMHz:  atoi(parts[6]),
+		PState:      strings.TrimSpace(parts[7]),
+		PowerLimitW: atof(parts[8]),
 	}
 }
 
 func readMemoryStatus() MemoryStatus {
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return MemoryStatus{}
+		return MemoryStatus{Swappiness: -1}
 	}
-	var avail, swapTotal, swapFree int
+	var total, avail, swapTotal, swapFree int
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -301,6 +401,8 @@ func readMemoryStatus() MemoryStatus {
 		}
 		val, _ := strconv.Atoi(fields[1])
 		switch fields[0] {
+		case "MemTotal:":
+			total = val / 1024
 		case "MemAvailable:":
 			avail = val / 1024
 		case "SwapTotal:":
@@ -309,10 +411,176 @@ func readMemoryStatus() MemoryStatus {
 			swapFree = val / 1024
 		}
 	}
-	return MemoryStatus{
-		MemAvailableMiB: avail,
-		SwapUsedMiB:     swapTotal - swapFree,
+	used := total - avail
+	if used < 0 {
+		used = 0
 	}
+	swappiness := -1
+	if b, err := os.ReadFile("/proc/sys/vm/swappiness"); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			swappiness = v
+		}
+	}
+	return MemoryStatus{
+		MemTotalMiB:     total,
+		MemUsedMiB:      used,
+		MemAvailableMiB: avail,
+		SwapTotalMiB:    swapTotal,
+		SwapUsedMiB:     swapTotal - swapFree,
+		Swappiness:      swappiness,
+	}
+}
+
+type cpuSample struct {
+	total uint64
+	idle  uint64
+}
+
+var (
+	cachedCPUMask string
+	maskOnce      sync.Once
+)
+
+func detectThreadMaskOnce() string {
+	maskOnce.Do(func() {
+		out, err := exec.Command("lscpu", "-e=CPU,CORE").Output()
+		if err != nil {
+			return
+		}
+		coreToCPU := make(map[int]int)
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			cpu, e1 := strconv.Atoi(fields[0])
+			core, e2 := strconv.Atoi(fields[1])
+			if e1 == nil && e2 == nil {
+				if prev, ok := coreToCPU[core]; !ok || cpu < prev {
+					coreToCPU[core] = cpu
+				}
+			}
+		}
+		var mask uint64
+		for _, c := range coreToCPU {
+			if c >= 0 && c < 64 {
+				mask |= 1 << uint(c)
+			}
+		}
+		if mask > 0 {
+			cachedCPUMask = fmt.Sprintf("0x%x (%d phys)", mask, len(coreToCPU))
+		}
+	})
+	return cachedCPUMask
+}
+
+func (s *Stats) sampleTelemetry(ctx context.Context) {
+	gpu := queryGPUStatus(ctx)
+	mem := readMemoryStatus()
+	cpu := s.readCPUStatus()
+	s.teleMu.Lock()
+	s.gpu = gpu
+	s.memory = mem
+	s.cpu = cpu
+	s.teleMu.Unlock()
+}
+
+func (s *Stats) runTelemetrySampler() {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.sampleTelemetry(context.Background())
+		}
+	}
+}
+
+// Stop halts the background 1 Hz telemetry sampler.
+func (s *Stats) Stop() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+}
+
+// TelemetrySnapshot returns the latest cached GPU, memory, and CPU telemetry.
+func (s *Stats) TelemetrySnapshot() (GPUStatus, MemoryStatus, CPUStatus) {
+	s.teleMu.RLock()
+	defer s.teleMu.RUnlock()
+	perCore := make([]float64, len(s.cpu.PerCoreCPU))
+	copy(perCore, s.cpu.PerCoreCPU)
+	cpuCopy := s.cpu
+	cpuCopy.PerCoreCPU = perCore
+	return s.gpu, s.memory, cpuCopy
+}
+
+func (s *Stats) readCPUStatus() CPUStatus {
+	gov := "unknown"
+	if b, err := os.ReadFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"); err == nil {
+		gov = strings.TrimSpace(string(b))
+	}
+	var pct float64
+	var perCore []float64
+	if b, err := os.ReadFile("/proc/stat"); err == nil {
+		lines := strings.Split(string(b), "\n")
+		for _, line := range lines {
+			fields := strings.Fields(line)
+			if len(fields) < 5 || !strings.HasPrefix(fields[0], "cpu") {
+				continue
+			}
+			var total, idle uint64
+			for i := 1; i < len(fields); i++ {
+				v, _ := strconv.ParseUint(fields[i], 10, 64)
+				total += v
+				if i == 4 || i == 5 {
+					idle += v
+				}
+			}
+			if fields[0] == "cpu" {
+				if s.prevCPUTotal > 0 && total > s.prevCPUTotal {
+					dt := float64(total - s.prevCPUTotal)
+					di := float64(idle - s.prevCPUIdle)
+					pct = clampPct(((dt - di) / dt) * 100.0)
+				}
+				s.prevCPUTotal = total
+				s.prevCPUIdle = idle
+			} else if coreIdx, err := strconv.Atoi(strings.TrimPrefix(fields[0], "cpu")); err == nil && coreIdx >= 0 {
+				var corePct float64
+				if prev, ok := s.prevPerCore[coreIdx]; ok && total > prev.total {
+					dt := float64(total - prev.total)
+					di := float64(idle - prev.idle)
+					corePct = clampPct(((dt - di) / dt) * 100.0)
+				}
+				s.prevPerCore[coreIdx] = cpuSample{total: total, idle: idle}
+				for len(perCore) <= coreIdx {
+					perCore = append(perCore, 0)
+				}
+				perCore[coreIdx] = corePct
+			}
+		}
+	}
+	return CPUStatus{
+		CPUPercent:  pct,
+		PerCoreCPU:  perCore,
+		CPUGovernor: gov,
+		CPUCores:    runtime.NumCPU(),
+		ThreadMask:  detectThreadMaskOnce(),
+	}
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 func (g *Guard) queryLlamaMetrics(ctx context.Context) LlamaMetrics {
@@ -336,11 +604,53 @@ func (g *Guard) queryLlamaMetrics(ctx context.Context) LlamaMetrics {
 		return LlamaMetrics{Available: false}
 	}
 	text := string(body)
-	return LlamaMetrics{
+	lm := LlamaMetrics{
 		Available:    true,
 		PredictedTPS: parsePromValue(text, "llamacpp:predicted_tokens_seconds"),
 		PromptTPS:    parsePromValue(text, "llamacpp:prompt_tokens_seconds"),
 	}
+	if g.Stats != nil && (lm.PredictedTPS > 0 || lm.PromptTPS > 0) {
+		g.Stats.RecordPerf(lm.PredictedTPS, lm.PromptTPS, 0)
+	}
+	return lm
+}
+
+func (g *Guard) queryRouterModels(ctx context.Context) []ModelStatus {
+	mctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/models"
+	req, err := http.NewRequestWithContext(mctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := g.Client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Status struct {
+				Value string `json:"value"`
+			} `json:"status"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload); err != nil {
+		return nil
+	}
+	out := make([]ModelStatus, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		st := m.Status.Value
+		if st == "" {
+			st = "loaded"
+		}
+		out = append(out, ModelStatus{ID: m.ID, Status: st})
+	}
+	return out
 }
 
 func parsePromValue(text, prefix string) float64 {
@@ -358,19 +668,118 @@ func parsePromValue(text, prefix string) float64 {
 	return 0
 }
 
+func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
+	var snap StatsSnapshot
+	var gpu GPUStatus
+	var mem MemoryStatus
+	var cpu CPUStatus
+	if g.Stats != nil {
+		snap = g.Stats.Snapshot()
+		gpu, mem, cpu = g.Stats.TelemetrySnapshot()
+	}
+	lm := g.queryLlamaMetrics(ctx)
+	return StatusResponse{
+		Guard:   snap,
+		GPU:     gpu,
+		Memory:  mem,
+		CPU:     cpu,
+		Metrics: lm,
+		Models:  g.queryRouterModels(ctx),
+	}
+}
+
 func (g *Guard) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	res := StatusResponse{
-		Guard:   g.Stats.Snapshot(),
-		GPU:     queryGPUStatus(r.Context()),
-		Memory:  readMemoryStatus(),
-		Metrics: g.queryLlamaMetrics(r.Context()),
-	}
+	res := g.buildStatusResponse(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (g *Guard) handleStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, ok := w.(http.Flusher)
+
+	send := func() bool {
+		raw, err := json.Marshal(g.buildStatusResponse(r.Context()))
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			return false
+		}
+		if ok {
+			flusher.Flush()
+		}
+		return true
+	}
+
+	if !send() {
+		return
+	}
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !send() {
+				return
+			}
+		}
+	}
+}
+
+func (g *Guard) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	n := 100
+	if q := strings.TrimSpace(r.URL.Query().Get("lines")); q != "" {
+		if v, err := strconv.Atoi(q); err == nil {
+			if v < 1 {
+				v = 1
+			}
+			if v > 500 {
+				v = 500
+			}
+			n = v
+		}
+	}
+
+	var lines []string
+	lctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(lctx, "journalctl", "--user", "-u", "qwen4ctl.service", "-n", strconv.Itoa(n), "--no-pager").Output()
+	if err == nil {
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.TrimSpace(l) != "" {
+				lines = append(lines, l)
+			}
+		}
+	}
+	if len(lines) == 0 && g.Stats != nil {
+		snap := g.Stats.Snapshot()
+		for _, ev := range snap.Events {
+			lines = append(lines, fmt.Sprintf("%s [%s] %s", ev.Timestamp.Format(time.RFC3339), ev.Type, ev.Detail))
+		}
+		if len(lines) == 0 {
+			lines = []string{fmt.Sprintf("%s [guard] listening (active_model=%s, compact_at=%d)", snap.StartedAt.Format(time.RFC3339), snap.ActiveModel, snap.CompactAt)}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"lines": lines})
 }
 
 func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -389,7 +798,123 @@ func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := g.Stats.SetConfig(req.GuardEnabled, req.CompactAt)
-	g.CompactAt = snap.CompactAt
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snap)
+}
+
+func (g *Guard) handleMemories(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		if g.Memory == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"memories": []any{}})
+			return
+		}
+		items, err := g.Memory.List()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"memories": items})
+	case http.MethodDelete:
+		if g.Memory == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"cleared": 0})
+			return
+		}
+		target := strings.TrimSpace(r.URL.Query().Get("project"))
+		if target == "" {
+			target = "all"
+		}
+		n, err := g.Memory.Clear(target)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			return
+		}
+		g.Stats.RecordEvent("memory", fmt.Sprintf("cleared %d project memory (%s)", n, target))
+		_ = json.NewEncoder(w).Encode(map[string]any{"cleared": n})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (g *Guard) handleTestPing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	model := g.Stats.GetActiveModel()
+	payload := map[string]any{
+		"model":       model,
+		"messages":    []map[string]string{{"role": "user", "content": "Reply with OK."}},
+		"max_tokens":  16,
+		"temperature": 0.2,
+		"stream":      true,
+		"chat_template_kwargs": map[string]any{
+			"enable_thinking": false,
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/chat/completions"
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(raw))
+	if err != nil {
+		g.writeBadGateway(w, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	t0 := time.Now()
+	resp, err := g.Client.Do(req)
+	if err != nil {
+		g.writeBadGateway(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": string(b)})
+		return
+	}
+
+	var firstTok time.Time
+	chunks := 0
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 16*1024), 512*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		if firstTok.IsZero() {
+			firstTok = time.Now()
+		}
+		chunks++
+	}
+	tEnd := time.Now()
+	var ttftMs, decodeTPS float64
+	if !firstTok.IsZero() {
+		ttftMs = float64(firstTok.Sub(t0).Milliseconds())
+		genS := tEnd.Sub(firstTok).Seconds()
+		if genS > 0 && chunks > 1 {
+			decodeTPS = float64(chunks-1) / genS
+		} else if totS := tEnd.Sub(t0).Seconds(); totS > 0 && chunks > 0 {
+			decodeTPS = float64(chunks) / totS
+		}
+	}
+	g.Stats.RecordPerf(decodeTPS, 0, ttftMs)
+	g.Stats.RecordEvent("speed_test", fmt.Sprintf("%.1f tok/s | TTFT %.0f ms (%d chunks)", decodeTPS, ttftMs, chunks))
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ttft_ms":    ttftMs,
+		"decode_tps": decodeTPS,
+		"chunks":     chunks,
+	})
 }

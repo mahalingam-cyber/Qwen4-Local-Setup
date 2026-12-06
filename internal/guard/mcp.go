@@ -78,12 +78,7 @@ func (g *Guard) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool: " + p.Name})
 			return
 		}
-		status := StatusResponse{
-			Guard:   g.Stats.Snapshot(),
-			GPU:     queryGPUStatus(r.Context()),
-			Memory:  readMemoryStatus(),
-			Metrics: g.queryLlamaMetrics(r.Context()),
-		}
+		status := g.buildStatusResponse(r.Context())
 		raw, _ := json.MarshalIndent(status, "", "  ")
 		writeRPC(w, req.ID, map[string]any{
 			"content": []map[string]any{

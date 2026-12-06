@@ -27,16 +27,18 @@ func RenderUnit(execPath, workDir string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
 	b.WriteString("Description=qwen4ctl — Local Qwen4 Router & Guard Proxy\n")
-	b.WriteString("After=network-online.target\n\n")
+	b.WriteString("After=network-online.target\n")
+	b.WriteString("StartLimitIntervalSec=120\n")
+	b.WriteString("StartLimitBurst=5\n\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
 	fmt.Fprintf(&b, "ExecStart=%s run\n", execPath)
 	if workDir != "" {
 		fmt.Fprintf(&b, "WorkingDirectory=%s\n", workDir)
 	}
-	b.WriteString("Environment=NO_PROXY=127.0.0.1,localhost\n")
-	b.WriteString("Environment=no_proxy=127.0.0.1,localhost\n")
-	b.WriteString("Restart=on-failure\n")
+	b.WriteString("Environment=NO_PROXY=127.0.0.1,localhost,::1\n")
+	b.WriteString("Environment=no_proxy=127.0.0.1,localhost,::1\n")
+	b.WriteString("Restart=always\n")
 	b.WriteString("RestartSec=3\n\n")
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=default.target\n")
@@ -80,6 +82,27 @@ func Start() error { return runCmd("systemctl", "--user", "start", ServiceName) 
 
 // Stop stops qwen4ctl.service via systemctl --user.
 func Stop() error { return runCmd("systemctl", "--user", "stop", ServiceName) }
+
+// Restart restarts qwen4ctl.service via systemctl --user and prints status.
+func Restart() error {
+	if err := runCmd("systemctl", "--user", "restart", ServiceName); err != nil {
+		return err
+	}
+	return Status()
+}
+
+// IsActive returns the systemctl --user is-active state for qwen4ctl.service.
+func IsActive() string {
+	out, err := exec.Command("systemctl", "--user", "is-active", ServiceName).CombinedOutput()
+	s := strings.TrimSpace(string(out))
+	if s != "" {
+		return s
+	}
+	if err != nil {
+		return "unknown"
+	}
+	return "inactive"
+}
 
 // Status prints systemctl --user status for qwen4ctl.service.
 func Status() error { return runCmd("systemctl", "--user", "status", "--no-pager", ServiceName) }

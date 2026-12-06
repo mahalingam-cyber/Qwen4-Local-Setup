@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,6 +65,8 @@ func main() {
 		err = cmdMemory(args)
 	case "service":
 		err = cmdService(args)
+	case "status":
+		err = cmdStatus(cfg)
 	case "health":
 		err = bench.Health(cfg)
 	case "metrics":
@@ -77,6 +81,9 @@ func main() {
 		err = bench.Download(cfg)
 	case "download-vision":
 		err = bench.DownloadVision(cfg)
+	case "-h", "--help", "help":
+		usage()
+		return
 	default:
 		usage()
 		os.Exit(2)
@@ -92,12 +99,13 @@ func usage() {
 
 Commands:
   run [--no-guard]     Cleanup GPU, tune perf, generate models.ini, and launch router + guard proxy (:4026)
+  status               Show systemd service state & live guard, GPU, RAM, and TPS summary
   probe                Preflight check, generate models.ini, and print resolved llama-server command
   watch                Live 2s terminal + CSV monitor (tok/s, RAM, swap, VRAM, SM clock, temp)
   api-bench            Run 1 warm-up + 5 measured 4K streaming runs (logs CSV)
-  quality-bench        Run qwen4_quality.py coding benchmark against live server
+  quality-bench        Run external coding-quality harness against live server
   memory list|clear    Manage persisted per-project compacted summaries
-  service <action>     Manage systemd user service (install|start|stop|status|logs)
+  service <action>     Manage systemd user service (install|start|stop|restart|status|logs)
   health | metrics | telemetry | syscheck
   install | download | download-vision`)
 }
@@ -122,12 +130,20 @@ func prepare(cfg *config.Config, doCleanup bool) ([]string, error) {
 	}
 
 	if gpu, err := hardware.QueryGPU(); err == nil {
-		clamped, maxAllowed := hardware.ClampMoECacheMiB(cfg, gpu.FreeVRAMMiB)
+		effectiveFree := gpu.FreeVRAMMiB
+		if !doCleanup {
+			if llamaVRAM := hardware.LlamaServerVRAMMiB(); llamaVRAM > 0 {
+				effectiveFree += llamaVRAM
+				fmt.Printf("[qwen4ctl] live llama-server holding %d MiB VRAM; showing post-cleanup estimate (%d MiB free)\n",
+					llamaVRAM, effectiveFree)
+			}
+		}
+		clamped, maxAllowed := hardware.ClampMoECacheMiB(cfg, effectiveFree)
 		if clamped {
-			fmt.Printf("[qwen4ctl] Clamped MOE_CACHE_MIB -> %d MiB (free VRAM=%d MiB, >=512 MiB headroom)\n", maxAllowed, gpu.FreeVRAMMiB)
+			fmt.Printf("[qwen4ctl] Clamped MOE_CACHE_MIB -> %d MiB (free VRAM=%d MiB, >=512 MiB headroom)\n", maxAllowed, effectiveFree)
 		}
 		fmt.Printf("[qwen4ctl] GPU: %s | free=%d/%d MiB | MOE_CACHE_MIB=%d | CTX=%d\n",
-			gpu.Name, gpu.FreeVRAMMiB, gpu.TotalVRAMMiB, cfg.MoECacheMiB, cfg.Ctx)
+			gpu.Name, effectiveFree, gpu.TotalVRAMMiB, cfg.MoECacheMiB, cfg.Ctx)
 	}
 
 	return preset.GeneratePreset(cfg)
@@ -201,17 +217,19 @@ func cmdRun(cfg config.Config) error {
 		return err
 	}
 
+	llamaDone := make(chan error, 1)
+	go func() { llamaDone <- cmd.Wait() }()
+
 	stopLlama := func() {
 		if cmd.Process == nil {
 			return
 		}
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
 		select {
-		case <-done:
+		case <-llamaDone:
 		case <-time.After(5 * time.Second):
 			_ = cmd.Process.Kill()
+			<-llamaDone
 		}
 	}
 
@@ -219,11 +237,16 @@ func cmdRun(cfg config.Config) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	if !cfg.Guard {
-		go func() {
-			<-sigCh
+		select {
+		case <-sigCh:
 			stopLlama()
-		}()
-		return cmd.Wait()
+			return nil
+		case err := <-llamaDone:
+			if err != nil {
+				return fmt.Errorf("llama-server exited unexpectedly: %w", err)
+			}
+			return fmt.Errorf("llama-server exited unexpectedly")
+		}
 	}
 
 	// Wait for upstream llama-server /health
@@ -231,6 +254,17 @@ func cmdRun(cfg config.Config) error {
 	healthURL := fmt.Sprintf("http://%s:%d/health", cfg.Host, cfg.UpstreamPort)
 	ready := false
 	for i := 0; i < 240; i++ {
+		select {
+		case err := <-llamaDone:
+			if err != nil {
+				return fmt.Errorf("llama-server exited unexpectedly during startup: %w", err)
+			}
+			return fmt.Errorf("llama-server exited unexpectedly during startup")
+		case <-sigCh:
+			stopLlama()
+			return nil
+		default:
+		}
 		resp, err := client.Get(healthURL)
 		if err == nil {
 			_ = resp.Body.Close()
@@ -239,7 +273,17 @@ func cmdRun(cfg config.Config) error {
 				break
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case err := <-llamaDone:
+			if err != nil {
+				return fmt.Errorf("llama-server exited unexpectedly during startup: %w", err)
+			}
+			return fmt.Errorf("llama-server exited unexpectedly during startup")
+		case <-sigCh:
+			stopLlama()
+			return nil
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	if !ready {
 		stopLlama()
@@ -252,6 +296,7 @@ func cmdRun(cfg config.Config) error {
 		stopLlama()
 		return err
 	}
+	defer g.Close()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	srv := &http.Server{
@@ -260,22 +305,42 @@ func cmdRun(cfg config.Config) error {
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
+	shutdownDone := make(chan error, 1)
+	var shutdownOnce sync.Once
+	triggerShutdown := func(exitErr error, stopChild bool) {
+		shutdownOnce.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			if stopChild {
+				stopLlama()
+			}
+			shutdownDone <- exitErr
+		})
+	}
+
 	go func() {
-		<-sigCh
-		fmt.Println("\n[qwen4ctl] Shutting down guard proxy & llama-server...")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		stopLlama()
+		select {
+		case <-sigCh:
+			fmt.Println("\n[qwen4ctl] Shutting down guard proxy & llama-server...")
+			triggerShutdown(nil, true)
+		case err := <-llamaDone:
+			fmt.Fprintf(os.Stderr, "\n[qwen4ctl] llama-server exited unexpectedly (%v) -> exiting non-zero for systemd restart\n", err)
+			if err != nil {
+				triggerShutdown(fmt.Errorf("llama-server exited unexpectedly: %w", err), false)
+			} else {
+				triggerShutdown(fmt.Errorf("llama-server exited unexpectedly"), false)
+			}
+		}
 	}()
 
 	fmt.Printf("[qwen4ctl] Guard proxy listening on http://%s -> %s (ctx=%d, compact_at=%d)\n",
 		addr, upstreamBase, cfg.Ctx, cfg.GuardCompactAt)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		stopLlama()
-		return err
+		triggerShutdown(err, true)
+		return <-shutdownDone
 	}
-	return nil
+	return <-shutdownDone
 }
 
 func cmdMemory(args []string) error {
@@ -313,7 +378,7 @@ func cmdMemory(args []string) error {
 
 func cmdService(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: qwen4ctl service {install|start|stop|status|logs}")
+		return fmt.Errorf("usage: qwen4ctl service {install|start|stop|restart|status|logs}")
 	}
 	switch args[0] {
 	case "install":
@@ -322,11 +387,55 @@ func cmdService(args []string) error {
 		return service.Start()
 	case "stop":
 		return service.Stop()
+	case "restart":
+		return service.Restart()
 	case "status":
 		return service.Status()
 	case "logs":
 		return service.Logs()
 	default:
-		return fmt.Errorf("unknown service action %q (use: install|start|stop|status|logs)", args[0])
+		return fmt.Errorf("unknown service action %q (use: install|start|stop|restart|status|logs)", args[0])
 	}
+}
+
+func cmdStatus(cfg config.Config) error {
+	fmt.Printf("Service: %s (%s)\n", service.ServiceName, service.IsActive())
+
+	u := fmt.Sprintf("http://%s:%d/api/guard/status", cfg.Host, cfg.Port)
+	resp, err := bench.DirectClient(1 * time.Second).Get(u)
+	if err != nil {
+		fmt.Printf("Proxy:   unreachable at http://%s:%d (%v)\n", cfg.Host, cfg.Port, err)
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Printf("Proxy:   HTTP %d from %s\n", resp.StatusCode, u)
+		return nil
+	}
+	var st guard.StatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return err
+	}
+	guardState := "OFF"
+	if st.Guard.GuardEnabled {
+		guardState = "ON"
+	}
+	liveTPS := st.Metrics.PredictedTPS
+	if liveTPS == 0 {
+		liveTPS = st.Guard.LastDecodeTPS
+	}
+	fmt.Printf("Guard:   %s | compact_at=%d | requests=%d | uptime=%ds\n",
+		guardState, st.Guard.CompactAt, st.Guard.TotalRequests, st.Guard.UptimeSeconds)
+	fmt.Printf("Model:   %s\n", st.Guard.ActiveModel)
+	fmt.Printf("TPS:     live=%.1f | last=%.1f | peak=%.1f tok/s | PP=%.0f | TTFT=%.0f ms\n",
+		liveTPS, st.Guard.LastDecodeTPS, st.Guard.PeakDecodeTPS, st.Guard.LastPromptTPS, st.Guard.LastTTFTMs)
+	fmt.Printf("Context: %d / %d tokens\n", st.Guard.LastPromptTokens, cfg.Ctx)
+	if st.GPU.Available {
+		fmt.Printf("VRAM:    %d / %d MiB (util=%d%%, %.0fC, %.1fW, %d MHz)\n",
+			st.GPU.VRAMUsed, st.GPU.VRAMTotal, st.GPU.UtilPct, st.GPU.TempC, st.GPU.PowerW, st.GPU.SMClockMHz)
+	}
+	fmt.Printf("RAM:     %d / %d MiB (%d MiB avail) | Swap: %d / %d MiB (swappiness=%d)\n",
+		st.Memory.MemUsedMiB, st.Memory.MemTotalMiB, st.Memory.MemAvailableMiB,
+		st.Memory.SwapUsedMiB, st.Memory.SwapTotalMiB, st.Memory.Swappiness)
+	return nil
 }

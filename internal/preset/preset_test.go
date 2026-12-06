@@ -31,6 +31,7 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 		"override-tensor = per_layer_token_embd=CPU",
 		"cpu-mask = 0x555",
 		"reasoning-budget = 8196",
+		"no-reasoning-preserve = true",
 	} {
 		if !strings.Contains(ini, want) {
 			t.Errorf("missing %q in generated models.ini:\n%s", want, ini)

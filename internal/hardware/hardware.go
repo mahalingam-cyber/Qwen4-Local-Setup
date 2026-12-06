@@ -227,6 +227,27 @@ func PerfTune() (messages []string) {
 	return messages
 }
 
+// LlamaServerVRAMMiB returns total VRAM in MiB currently held by running llama-server processes.
+func LlamaServerVRAMMiB() int {
+	out, err := exec.Command("nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		if strings.Contains(strings.ToLower(parts[0]), "llama-server") {
+			if mem, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+				total += mem
+			}
+		}
+	}
+	return total
+}
+
 // IsProtectedDesktopProc returns true for display-server and desktop-shell processes that must never be killed.
 func IsProtectedDesktopProc(pname string) bool {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(pname)))

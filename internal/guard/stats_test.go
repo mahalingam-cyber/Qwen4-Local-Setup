@@ -1,13 +1,16 @@
 package guard
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/qwen4-local/qwen4ctl/internal/memory"
 )
@@ -78,7 +81,7 @@ func TestGuard_StatusAndConfigEndpoints(t *testing.T) {
 	newPaths := append([]string(nil), m.paths[pathsBefore:]...)
 	m.mu.Unlock()
 	for _, upPath := range newPaths {
-		if upPath != "GET /metrics" {
+		if upPath != "GET /metrics" && upPath != "GET /v1/models" {
 			t.Fatalf("unexpected upstream path %q during /api/guard/status", upPath)
 		}
 	}
@@ -183,7 +186,7 @@ func TestGuard_ProjectMemorySaveAndRestore(t *testing.T) {
 		if i%2 == 1 {
 			role = "assistant"
 		}
-		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 26000)})
+		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 28000)})
 	}
 	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
@@ -212,7 +215,132 @@ func TestGuard_ProjectMemorySaveAndRestore(t *testing.T) {
 	msgs := m.captured[0]["messages"].([]any)
 	m.mu.Unlock()
 	sysContent := msgs[0].(map[string]any)["content"].(string)
-	if !strings.Contains(sysContent, "[Restored Project Memory]") || !strings.Contains(sysContent, "compacted summary") {
-		t.Fatalf("expected restored project memory in system prompt, got %q", sysContent)
+	if sysContent != "cwd: /home/dev/awesome-app" {
+		t.Fatalf("expected system prompt untouched for KV cache, got %q", sysContent)
+	}
+	userContent := msgs[1].(map[string]any)["content"].(string)
+	if !strings.Contains(userContent, "[Restored Project Memory]") || !strings.Contains(userContent, "compacted summary") {
+		t.Fatalf("expected restored project memory in first user message, got %q", userContent)
+	}
+}
+
+func TestGuard_MemoriesAndTestPingAndTelemetryFields(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 65000, 42000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Memory = memory.NewStore(t.TempDir())
+	if err := g.Memory.Save("/home/dev/proj-1", "summary one"); err != nil {
+		t.Fatal(err)
+	}
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	// 1. POST /api/guard/test-ping
+	resp, err := http.Post(gs.URL+"/api/guard/test-ping", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("test-ping status=%d", resp.StatusCode)
+	}
+	var pingOut struct {
+		TTFTMs    float64 `json:"ttft_ms"`
+		DecodeTPS float64 `json:"decode_tps"`
+		Chunks    int     `json:"chunks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&pingOut); err != nil {
+		t.Fatal(err)
+	}
+	if pingOut.Chunks == 0 {
+		t.Fatalf("expected chunks > 0 from test-ping, got %+v", pingOut)
+	}
+
+	// 2. GET /api/guard/status includes CPU, Memory, and Models
+	stResp, err := http.Get(gs.URL + "/api/guard/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stResp.Body.Close()
+	var sr StatusResponse
+	if err := json.NewDecoder(stResp.Body).Decode(&sr); err != nil {
+		t.Fatal(err)
+	}
+	if sr.CPU.CPUCores <= 0 || sr.Memory.MemTotalMiB <= 0 {
+		t.Fatalf("expected CPUCores > 0 and MemTotalMiB > 0, got cpu=%+v mem=%+v", sr.CPU, sr.Memory)
+	}
+	if len(sr.CPU.PerCoreCPU) == 0 {
+		t.Fatalf("expected PerCoreCPU populated from /proc/stat")
+	}
+
+	// 2b. GET /api/guard/logs
+	logResp, err := http.Get(gs.URL + "/api/guard/logs?lines=25")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logResp.Body.Close()
+	if logResp.StatusCode != http.StatusOK {
+		t.Fatalf("logs status=%d", logResp.StatusCode)
+	}
+	var logOut struct {
+		Lines []string `json:"lines"`
+	}
+	if err := json.NewDecoder(logResp.Body).Decode(&logOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(logOut.Lines) == 0 {
+		t.Fatalf("expected non-empty logs")
+	}
+
+	// 2c. GET /api/guard/stream (SSE)
+	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer scancel()
+	sreq, _ := http.NewRequestWithContext(sctx, http.MethodGet, gs.URL+"/api/guard/stream", nil)
+	sresp, err := http.DefaultClient.Do(sreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sresp.Body.Close()
+	if !strings.Contains(sresp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", sresp.Header.Get("Content-Type"))
+	}
+	sc := bufio.NewScanner(sresp.Body)
+	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "data: ") {
+		t.Fatalf("expected SSE data frame, got %q (err=%v)", sc.Text(), sc.Err())
+	}
+	scancel()
+
+	// 3. GET /api/guard/memories & DELETE /api/guard/memories
+	mResp, err := http.Get(gs.URL + "/api/guard/memories")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mResp.Body.Close()
+	var memList struct {
+		Memories []memory.ProjectMemory `json:"memories"`
+	}
+	if err := json.NewDecoder(mResp.Body).Decode(&memList); err != nil {
+		t.Fatal(err)
+	}
+	if len(memList.Memories) != 1 || memList.Memories[0].ProjectID != "/home/dev/proj-1" {
+		t.Fatalf("unexpected memories list: %+v", memList.Memories)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, gs.URL+"/api/guard/memories?project="+memList.Memories[0].Key, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete memory status=%d", delResp.StatusCode)
+	}
+	items, _ := g.Memory.List()
+	if len(items) != 0 {
+		t.Fatalf("expected 0 memories after DELETE, got %d", len(items))
 	}
 }

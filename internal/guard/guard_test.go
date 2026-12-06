@@ -138,7 +138,7 @@ func TestGuard_SanitizeClampAndBudgets(t *testing.T) {
 	// >45K -> 2048
 	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
-		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("y", 160000)}},
+		"messages": []map[string]any{{"role": "user", "content": strings.Repeat("y", 180000)}},
 	})
 	if st != 200 {
 		t.Fatalf("status=%d", st)
@@ -188,7 +188,7 @@ func TestGuard_ToolTrimAndCompactionAndLoopBreaker(t *testing.T) {
 		if i%2 == 1 {
 			role = "assistant"
 		}
-		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 26000)})
+		bigMsgs = append(bigMsgs, map[string]any{"role": role, "content": strings.Repeat("Z", 28000)})
 	}
 	st, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
 		"model":    "Qwen 4 - 35B",
@@ -290,5 +290,168 @@ func TestGuard_SmallModelAndSSEAndCancel(t *testing.T) {
 	case <-m.canceled:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("upstream did not observe context cancellation")
+	}
+}
+
+func TestGuard_EstimateTokensCharsPer38(t *testing.T) {
+	msgs := []any{map[string]any{"role": "user", "content": strings.Repeat("a", 300)}}
+	est := EstimateTokens(msgs, nil)
+	if est < 85 || est > 100 {
+		t.Fatalf("expected chars/3.8 estimate (~90), got %d", est)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestGuard_LoopHistoryCapAndMaxBytesAndRace(t *testing.T) {
+	_, up := newMockUpstream()
+	defer up.Close()
+
+	g, err := New(up.URL, 65000, 42000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+
+	// Cap loopHistory to 256 entries
+	tc := []any{map[string]any{"function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`}}}
+	for i := 0; i < 300; i++ {
+		msgs := []any{
+			map[string]any{"role": "user", "content": strings.Repeat("u", 1+(i%7)) + string(rune('a'+(i%26))) + strings.Repeat("!", i/26+1)},
+			map[string]any{"role": "assistant", "tool_calls": tc},
+		}
+		g.CheckAndBreakLoop(msgs)
+	}
+	g.loopMu.Lock()
+	gotLen := len(g.loopHistory)
+	gotOrderLen := len(g.loopOrder)
+	g.loopMu.Unlock()
+	if gotLen != maxLoopHistoryEntries || gotLen != gotOrderLen {
+		t.Fatalf("expected loopHistory capped at %d (order=%d), got %d", maxLoopHistoryEntries, gotOrderLen, gotLen)
+	}
+
+	// Reject oversized body > 64 MiB with 413
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.LimitReader(zeroReader{}, maxChatBodyBytes+1))
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large, got %d", rec.Code)
+	}
+
+	// Concurrent config writes + chat requests + status/MCP reads under -race
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				_, _ = postJSON(t, gs.URL+"/api/guard/config", map[string]any{
+					"compact_at": 20000 + (id*5+j)*500,
+				})
+				_, _ = postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+					"model":    "Qwen 4 - 35B",
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+				})
+				if r, err := http.Get(gs.URL + "/api/guard/status"); err == nil {
+					_ = r.Body.Close()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestGuard_SSEKeepaliveDuringLongPP(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 65000, 32000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.keepaliveInterval = 30 * time.Millisecond
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	st, raw := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "long prompt"}},
+	})
+	if st != 200 {
+		t.Fatalf("status=%d", st)
+	}
+	s := string(raw)
+	if !strings.Contains(s, ": keepalive") || !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("expected keepalive + [DONE], got %q", s)
+	}
+}
+
+func TestGuard_DisconnectAbortsPendingPP(t *testing.T) {
+	started := make(chan struct{}, 1)
+	aborted := make(chan struct{}, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case aborted <- struct{}{}:
+			default:
+			}
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 65000, 32000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.keepaliveInterval = 25 * time.Millisecond
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	body, _ := json.Marshal(map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "abort me"}},
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gs.URL+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive request")
+	}
+	cancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream did not abort when client disconnected during PP")
 	}
 }

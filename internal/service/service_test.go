@@ -9,10 +9,12 @@ func TestRenderUnit(t *testing.T) {
 	unit := RenderUnit("/usr/local/bin/qwen4ctl", "/opt/qwen4")
 	for _, want := range []string{
 		"[Unit]",
+		"StartLimitIntervalSec=120",
+		"StartLimitBurst=5",
 		"ExecStart=/usr/local/bin/qwen4ctl run",
 		"WorkingDirectory=/opt/qwen4",
-		"Environment=NO_PROXY=127.0.0.1,localhost",
-		"Restart=on-failure",
+		"Environment=NO_PROXY=127.0.0.1,localhost,::1",
+		"Restart=always",
 		"RestartSec=3",
 		"WantedBy=default.target",
 	} {

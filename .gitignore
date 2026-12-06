@@ -7,3 +7,4 @@ __pycache__/
 models.ini
 thinking_payload.json
 /qwen4ctl
+web/node_modules/

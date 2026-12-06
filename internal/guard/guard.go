@@ -1,11 +1,13 @@
 package guard
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,10 +23,12 @@ import (
 )
 
 const (
-	ToolTrimThreshold = 12000
-	ToolTrimEdge      = 4000
-	ToolTrimMarker    = "\n[...truncated by qwen4_guard...]\n"
-	LoopReminder      = "Stop repeating the same failing tool call; inspect the error and try a different approach."
+	ToolTrimThreshold     = 12000
+	ToolTrimEdge          = 4000
+	ToolTrimMarker        = "\n[...truncated by qwen4_guard...]\n"
+	LoopReminder          = "Stop repeating the same failing tool call; inspect the error and try a different approach."
+	maxLoopHistoryEntries = 256
+	maxChatBodyBytes      = 64 << 20
 )
 
 // Guard tracks loop history, runtime stats, and proxies requests to llama-server.
@@ -32,14 +36,24 @@ type Guard struct {
 	UpstreamURL *url.URL
 	CtxLimit    int
 	CompactAt   int
-	Client      *http.Client
-	Proxy       *httputil.ReverseProxy
-	Stats       *Stats
-	Memory      *memory.Store
-	Cloud       CloudConfig
+	Client            *http.Client
+	StreamClient      *http.Client
+	Proxy             *httputil.ReverseProxy
+	Stats             *Stats
+	Memory            *memory.Store
+	Cloud             CloudConfig
+	keepaliveInterval time.Duration
 
 	loopMu      sync.Mutex
 	loopHistory map[string][]string
+	loopOrder   []string
+}
+
+// Close releases background resources held by Guard (such as the 1 Hz telemetry sampler).
+func (g *Guard) Close() {
+	if g != nil && g.Stats != nil {
+		g.Stats.Stop()
+	}
 }
 
 // New creates a Guard reverse proxy targeting upstreamBaseURL (e.g. http://127.0.0.1:4027)
@@ -63,15 +77,20 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Transport: transport,
 		Timeout:   120 * time.Second,
 	}
+	streamClient := &http.Client{
+		Transport: transport,
+	}
 	g := &Guard{
-		UpstreamURL: u,
-		CtxLimit:    ctxLimit,
-		CompactAt:   compactAt,
-		Client:      client,
-		Stats:       NewStats("Qwen 4 - 35B", compactAt),
-		Memory:      memory.NewStore(""),
-		Cloud:       CloudConfigFromEnv(),
-		loopHistory: make(map[string][]string),
+		UpstreamURL:       u,
+		CtxLimit:          ctxLimit,
+		CompactAt:         compactAt,
+		Client:            client,
+		StreamClient:      streamClient,
+		Stats:             NewStats("Qwen 4 - 35B", compactAt),
+		Memory:            memory.NewStore(""),
+		Cloud:             CloudConfigFromEnv(),
+		keepaliveInterval: 10 * time.Second,
+		loopHistory:       make(map[string][]string),
 	}
 
 	rp := httputil.NewSingleHostReverseProxy(u)
@@ -101,28 +120,50 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 
 // ServeHTTP handles incoming HTTP requests, serving /api/guard/* locally and applying guard rules on POST /v1/chat/completions.
 func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
-	case "/dashboard", "/dashboard/":
+	switch {
+	case r.URL.Path == "/dashboard" || strings.HasPrefix(r.URL.Path, "/dashboard/"):
 		g.handleDashboard(w, r)
 		return
-	case "/api/guard/status":
+	case r.URL.Path == "/api/guard/status":
 		g.handleStatus(w, r)
 		return
-	case "/api/guard/config":
+	case r.URL.Path == "/api/guard/stream":
+		g.handleStream(w, r)
+		return
+	case r.URL.Path == "/api/guard/logs":
+		g.handleLogs(w, r)
+		return
+	case r.URL.Path == "/api/guard/config":
 		g.handleConfig(w, r)
 		return
-	case "/mcp":
+	case r.URL.Path == "/api/guard/memories":
+		g.handleMemories(w, r)
+		return
+	case r.URL.Path == "/api/guard/test-ping":
+		g.handleTestPing(w, r)
+		return
+	case r.URL.Path == "/mcp":
 		g.handleMCP(w, r)
 		return
 	}
 
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxChatBodyBytes)
 		raw, err := io.ReadAll(r.Body)
 		_ = r.Body.Close()
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "failed to read request body", http.StatusBadRequest)
+			return
+		}
 		var body map[string]any
 		isStream := false
 		guardActive := g.Stats == nil || g.Stats.IsGuardEnabled()
-		if err == nil && len(raw) > 0 {
+		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &body); err == nil && body != nil {
 				if reqModel, _ := body["model"].(string); strings.EqualFold(strings.TrimSpace(reqModel), "cloud-escalate") {
 					g.handleCloudEscalate(w, r, body)
@@ -145,7 +186,11 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					g.Stats.RecordRequest(model, 0)
 				}
 			}
-			if !isStream && guardActive && SelfHealEnabled() && body != nil {
+			if isStream {
+				g.handleStreamingWithKeepalive(w, r, raw)
+				return
+			}
+			if guardActive && SelfHealEnabled() && body != nil {
 				g.handleNonStreamingWithSelfHeal(w, r, body, raw)
 				return
 			}
@@ -168,7 +213,7 @@ func IsQwen4Model(modelName string) bool {
 	return norm == "qwen 4 - 35b" || strings.HasPrefix(norm, "qwen 4") || strings.HasPrefix(norm, "qwen4")
 }
 
-// EstimateTokens estimates token count using len(json)/3.4.
+// EstimateTokens estimates token count using len(json)/3.8.
 func EstimateTokens(messages []any, tools any) int {
 	payload := map[string]any{"messages": messages}
 	if tools != nil {
@@ -178,7 +223,7 @@ func EstimateTokens(messages []any, tools any) int {
 	if err != nil {
 		return 1
 	}
-	est := int(float64(len(raw)) / 3.4)
+	est := int(float64(len(raw)) / 3.8)
 	if est < 1 {
 		return 1
 	}
@@ -282,6 +327,25 @@ func (g *Guard) checkAndBreakLoop(messages []any) ([]any, bool) {
 	if len(sigs) > 0 {
 		lastSig := sigs[len(sigs)-1]
 		g.loopMu.Lock()
+		if g.loopHistory == nil {
+			g.loopHistory = make(map[string][]string)
+		}
+		if _, exists := g.loopHistory[prefixKey]; !exists {
+			for len(g.loopHistory) >= maxLoopHistoryEntries && len(g.loopOrder) > 0 {
+				oldest := g.loopOrder[0]
+				g.loopOrder = g.loopOrder[1:]
+				delete(g.loopHistory, oldest)
+			}
+			g.loopOrder = append(g.loopOrder, prefixKey)
+		} else {
+			for i, k := range g.loopOrder {
+				if k == prefixKey {
+					g.loopOrder = append(g.loopOrder[:i], g.loopOrder[i+1:]...)
+					g.loopOrder = append(g.loopOrder, prefixKey)
+					break
+				}
+			}
+		}
 		hist := append(g.loopHistory[prefixKey], lastSig)
 		if len(hist) > 12 {
 			hist = hist[len(hist)-12:]
@@ -555,25 +619,169 @@ func injectRestoredMemory(messages []any, summary string) []any {
 		}
 	}
 	note := header + "\n" + summary
+	// Never mutate messages[0] when it is a system prompt so llama-server's KV prefix cache stays intact.
+	startIdx := 0
 	if len(messages) > 0 {
 		if m0, ok := messages[0].(map[string]any); ok && m0["role"] == "system" {
-			if s, ok := m0["content"].(string); ok {
-				cp := make(map[string]any, len(m0))
-				for k, v := range m0 {
+			startIdx = 1
+		}
+	}
+	for i := startIdx; i < len(messages); i++ {
+		if m, ok := messages[i].(map[string]any); ok && m["role"] == "user" {
+			if s, ok := m["content"].(string); ok {
+				cp := make(map[string]any, len(m))
+				for k, v := range m {
 					cp[k] = v
 				}
-				cp["content"] = s + "\n\n" + note
+				cp["content"] = note + "\n\n" + s
 				out := make([]any, len(messages))
 				copy(out, messages)
-				out[0] = cp
+				out[i] = cp
 				return out
 			}
 		}
 	}
-	out := make([]any, 0, len(messages)+1)
-	out = append(out, map[string]any{"role": "system", "content": note})
-	out = append(out, messages...)
-	return out
+	return messages
+}
+
+func (g *Guard) handleStreamingWithKeepalive(w http.ResponseWriter, r *http.Request, rawReq []byte) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	upCtx, upCancel := context.WithCancel(r.Context())
+	defer upCancel()
+
+	target := strings.TrimRight(g.UpstreamURL.String(), "/") + r.URL.RequestURI()
+	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, target, bytes.NewReader(rawReq))
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", err.Error())
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+	copyHeaders(upReq.Header, r.Header)
+	upReq.Header.Set("Content-Type", "application/json")
+
+	type upResult struct {
+		resp *http.Response
+		err  error
+	}
+	respCh := make(chan upResult)
+	done := make(chan struct{})
+	defer close(done)
+
+	client := g.StreamClient
+	if client == nil {
+		client = g.Client
+	}
+	go func() {
+		resp, err := client.Do(upReq)
+		select {
+		case respCh <- upResult{resp: resp, err: err}:
+		case <-done:
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}()
+
+	interval := g.keepaliveInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var resp *http.Response
+	for resp == nil {
+		select {
+		case <-r.Context().Done():
+			log.Printf("[guard] client disconnected -> aborted upstream")
+			return
+		case <-ticker.C:
+			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				log.Printf("[guard] client disconnected -> aborted upstream")
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case res := <-respCh:
+			if res.err != nil {
+				if r.Context().Err() != nil {
+					log.Printf("[guard] client disconnected -> aborted upstream")
+					return
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":%q,\"type\":\"guard_error\"}}\n\n", res.err.Error())
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+			resp = res.resp
+		}
+	}
+
+	stopWatch := context.AfterFunc(r.Context(), func() {
+		_ = resp.Body.Close()
+	})
+	defer func() {
+		stopWatch()
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream HTTP %d: %s\"}}\n\n", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			if g.Stats != nil && bytes.HasPrefix(line, []byte("data:")) && bytes.Contains(line, []byte(`"prompt_tokens"`)) {
+				g.recordUsagePromptTokens(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:"))))
+			}
+			if _, werr := w.Write(line); werr != nil {
+				log.Printf("[guard] client disconnected -> aborted upstream")
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			if r.Context().Err() != nil {
+				log.Printf("[guard] client disconnected -> aborted upstream")
+			}
+			return
+		}
+	}
+}
+
+func (g *Guard) recordUsagePromptTokens(payload []byte) {
+	if g.Stats == nil || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return
+	}
+	var parsed struct {
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err == nil && parsed.Usage.PromptTokens > 0 {
+		g.Stats.SetLastPromptTokens(parsed.Usage.PromptTokens)
+	}
 }
 
 func asInt(v any) (int, bool) {
