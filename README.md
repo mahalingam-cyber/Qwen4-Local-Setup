@@ -2,11 +2,11 @@
 
 # Qwen4-Local-Setup
 
-**v5.1.2 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, 70K Context, Append-Only KV-Cache + Sticky Epoch Compaction (`< 20 ms`), Cross-Restart Slot Persistence, BM25 Lossless Archive, 1-URL Unified MCP Hub (`:4026/mcp`), Per-Turn JSONL Traces, Automated Eval Scorecard & React/Tailwind Dashboard for `Qwen4-35B-A3B` on 8 GB VRAM / 24 GB RAM**
+**v6.0.0 (Pure Go): Universal Local Agent Gateway — `qwen4ctl` Single-Binary Launcher, PolyStrata (`Qwen4-35B-A3B` `UD-Q3_K_XL` + Vision) Default Backend (`llama-server` Fallback), 80K Context, 40K Lossless Sticky Epoch Compaction (`< 20 ms`), Cross-Restart Slot Persistence, BM25 Lossless Archive, 1-URL Unified MCP Hub (`:4026/mcp`), Per-Turn JSONL Traces, Automated Eval Scorecard & React/Tailwind Dashboard on 8 GB VRAM / 24 GB RAM**
 
-[![v5.1.2 Pure Go](https://img.shields.io/badge/v5.1.2-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
-[![Decode: 37.6–38.5 tok/s](https://img.shields.io/badge/Decode-37.6--38.5%20tok%2Fs-brightgreen.svg)](BENCHMARKS.md)
-[![Context: 70K](https://img.shields.io/badge/Context-70K-blue.svg)](BENCHMARKS.md)
+[![v6.0.0 Pure Go](https://img.shields.io/badge/v6.0.0-Pure%20Go%20(Zero%20Deps)-00ADD8.svg)](go.mod)
+[![Backend: PolyStrata](https://img.shields.io/badge/Backend-PolyStrata%20UD--Q3__K__XL-8b5cf6.svg)](BENCHMARKS.md)
+[![Context: 80K](https://img.shields.io/badge/Context-80K-blue.svg)](BENCHMARKS.md)
 [![CI](https://img.shields.io/badge/CI-go%20vet%20%2B%20race%20test-success.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph G["qwen4ctl (:4026 — Pure Go Guard Proxy, stdlib only)"]
         G1["Security Gate + Self-Heal<br/>(Loopback Host/Origin/JSON CT, tool JSON retry)"]
-        G2["Append-Only 0->30K + Sticky Epoch<br/>(Stage A: ~/.cache/qwen4-archive/<br/>Stage B: <20ms seed + BM25 code recall)"]
+        G2["Append-Only 0->40K + Sticky Epoch<br/>(Stage A: ~/.cache/qwen4-archive/<br/>Stage B: <20ms seed + BM25 code recall)"]
         G3["Cross-Restart KV Slots + Async Traces<br/>(~/.cache/qwen4-slots, ~/.cache/qwen4-traces)"]
         G4["Embedded Dashboard (/dashboard)<br/>1-URL MCP Hub (/mcp + <tool_data> isolation)"]
     end
@@ -33,9 +33,9 @@ flowchart LR
     G -.->|"Optional MCP Sidecar (:4028)<br/>(repo_map, search_symbols, get_slice)"| M["code-index-mcp"]
     G -.->|"Optional 1-turn fallback<br/>(CLOUD_API_URL + CLOUD_API_KEY)"| C["Cloud LLM API<br/>(Disabled by default)"]
 
-    subgraph R["llama-server Router (:4027 — --models-max 1)"]
-        M1["Qwen 4 - 35B (Startup)<br/>SSD Lazy Engram + VRAM MoE Cache<br/>+ 0-VRAM Vision + --slot-save-path"]
-        M2["Optional On-Demand Models<br/>Spark X - 4B | MiniCPM - 2B | LFM 2.5 - 1.7B"]
+    subgraph R["PolyStrata (:4027 Default) / llama-server (Fallback)"]
+        M1["Qwen 4 - 35B (UD-Q3_K_XL + Vision, 80K)<br/>Transparent Aliasing & Live TPS<br/>Fallback: QWEN4_BACKEND=llamacpp"]
+        M2["Optional On-Demand Models (llamacpp)<br/>Spark X - 4B | MiniCPM - 2B | LFM 2.5 - 1.7B"]
     end
 ```
 
@@ -44,11 +44,11 @@ flowchart LR
 
 ---
 
-## Key Capabilities (`v5.0.0`)
+## Key Capabilities (`v6.0.0`)
 
 - **100% Pure Go Single Binary (`qwen4ctl`):** Built exclusively with the Go 1.22+ standard library (`go.mod` has zero external dependencies). The dashboard is embedded via `//go:embed`, so `go build` needs **no Node.js**.
-- **Roofline-Near 35B MoE on 8 GB VRAM:** Runs `Qwen4-35B-A3B` (`UD-IQ3_XXS`, ~28.7 GB) at **`36.2–39.7 tok/s`** streaming SSE chunk throughput (`37.92 tok/s` 10-run mean, `39.73` peak — `~90–92%` of the `43.8 tok/s` single-channel DDR5-5600 physical ceiling) using NVMe SSD lazy Engram (`mmap`) + dynamic VRAM MoE caching (`MOE_CACHE_CPU_SHARE=0.98`). See [`BENCHMARKS.md`](BENCHMARKS.md).
-- **Append-Only KV Preservation + Sticky Epoch Compaction (`< 20 ms`):** Below `COMPACT_AT=30000`, `messages[0]` and historical `role:"tool"` messages stay untouched. At `>= 30K`, Stage A masks large tool outputs to `~/.cache/qwen4-archive/` (`0600`) and Stage B builds a zero-LLM Binding-State Seed (`< 3,500` chars) with sticky `epochCache` splicing so subsequent turns keep 95–99% KV-cache hits.
+- **PolyStrata Default Backend (`UD-Q3_K_XL` + Vision, `80K` Context):** Defaults to `QWEN4_BACKEND=strata`, launching PolyStrata (`strata-poly` + `strata-vision` on `127.0.0.1:4027`) with `Qwen4-35B-A3B` `UD-Q3_K_XL` at `80,000` context within 8 GB VRAM, with transparent `"Qwen 4 - 35B"` ↔ upstream model aliasing and `QWEN4_BACKEND=llamacpp` fallback. See [`BENCHMARKS.md`](BENCHMARKS.md).
+- **Append-Only KV Preservation + Sticky Epoch Compaction (`< 20 ms`):** Below `COMPACT_AT=40000`, `messages[0]` and historical `role:"tool"` messages stay untouched. At `>= 40K`, Stage A masks large tool outputs to `~/.cache/qwen4-archive/` (`0600`) and Stage B builds a zero-LLM Binding-State Seed (`< 3,500` chars) with sticky `epochCache` splicing so subsequent turns keep 95–99% KV-cache hits.
 - **Cross-Restart KV-Cache Slot Persistence (`--slot-save-path`):** Emits `slot-save-path = ~/.cache/qwen4-slots` (`0700`) in `models.ini`, saves slots asynchronously after compaction or 60s session idle (`POST :child_port/slots/0?action=save`), and restores `<16-hex>.slot` on the first turn after a child restart (`POST :child_port/slots/0?action=restore`).
 - **Pure-Go BM25 + Code-Tokenizer Recall (`< 50 ms`):** `recall_archive` tokenizes `CamelCase`, `snake_case`, and `kebab-case` identifiers (`VerifyJWTToken` → `verify`, `jwt`, `token`, `verifyjwttoken`) and ranks archived turns/tool outputs via BM25 (`k1=1.2, b=0.75`) + exact-phrase bonus + recency decay across a 16 MiB RAM hot cache and unbounded-line NVMe disk fallback.
 - **1-URL Unified MCP Hub + Indirect Prompt-Injection Defense (`POST :4026/mcp`):** Exposes `get_runtime_health` and `recall_archive` locally while dynamically discovering/proxying `code-index-mcp` (`:4028`, 60s cache, graceful fallback). Untrusted tool outputs (`recall_archive`, `repo_map`, `search_symbols`, `get_slice`) are isolated inside `<tool_data source="..." trusted="false">...</tool_data>` with case-insensitive `</tool_data>` escaping.
@@ -71,7 +71,7 @@ flowchart LR
 
 | Tier | Hardware | Recommended Quant & Env Overrides | Notes |
 |---|---|---|---|
-| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `UD-IQ3_XXS` (default)<br>`MOE_CACHE_MIB=3600` (auto-clamped `>=512 MiB` free)<br>`CTX=70000`, `KV_TYPE_K=q8_0`, `KV_TYPE_V=q4_0` | Verified **37.60 tok/s** median (`38.52` peak) at 70K with `moe-cache-mib = 3600` (`7,317 / 8,151 MiB` VRAM). |
+| **Minimum / Tested Baseline** | **8 GB VRAM** (RTX 5050 Laptop `sm_120` / 4060 / 3070)<br>**22–24 GB RAM** + NVMe SSD | `QWEN4_BACKEND=strata` (default), `UD-Q3_K_XL` + Vision<br>`CTX=80000`, `COMPACT_AT=40000`<br>Fallback: `QWEN4_BACKEND=llamacpp`, `UD-IQ3_XXS`, `MOE_CACHE_MIB=3600` | PolyStrata `80K` + Vision loads in `7,258 / 8,151 MiB` VRAM; `llamacpp` fallback verified at **37.60 tok/s** median (`70K`). |
 | **Mid-Range** | **12–16 GB VRAM**<br>**32 GB RAM** + NVMe SSD | `UD-IQ3_XXS`, `UD-Q3_K_XL`, or `UD-IQ4_XS`<br>`MOE_CACHE_MIB=8000`–`11000`<br>`CTX=100000`–`131072` | Higher VRAM MoE cache hit rate and larger context headroom. |
 | **High-End** | **24 GB+ VRAM**<br>**32–64 GB RAM** | `UD-Q4_K_XL`<br>`MOE_CACHE_MIB=14000+` (or `CPU_MOE=0` when full model fits in VRAM) | Near-full or full GPU-resident MoE execution. |
 

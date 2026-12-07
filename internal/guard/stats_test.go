@@ -672,3 +672,35 @@ func TestGuard_ResetStatsEndpoint(t *testing.T) {
 		t.Fatalf("expected events cleared, got %d", len(g.Stats.Snapshot().Events))
 	}
 }
+
+func TestFetchUpstreamMetrics_PolyStrataJSON(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"live":{"state":"generating","tok_s":54.8,"prefill_tok_s_mean":312.5}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 80000, 40000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	// Idle (ActiveRequests == 0) must strictly report 0.0 tok/s even if upstream JSON has stale/non-zero tok_s.
+	idleMetrics := g.queryLlamaMetrics(context.Background(), 0)
+	if !idleMetrics.Available || idleMetrics.PredictedTPS != 0 {
+		t.Fatalf("expected idle PredictedTPS=0, got %+v", idleMetrics)
+	}
+
+	// Active request should surface live PolyStrata tok_s.
+	g.Stats.BeginRequest(100)
+	activeMetrics := g.queryLlamaMetrics(context.Background(), 0)
+	g.Stats.EndRequest()
+	if !activeMetrics.Available || activeMetrics.PredictedTPS != 54.8 || activeMetrics.PromptTPS != 312.5 {
+		t.Fatalf("expected active PredictedTPS=54.8 PromptTPS=312.5, got %+v", activeMetrics)
+	}
+}

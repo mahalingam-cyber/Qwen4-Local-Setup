@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,9 +49,12 @@ type compactionEpoch struct {
 
 // Guard tracks loop history, runtime stats, and proxies requests to llama-server.
 type Guard struct {
-	UpstreamURL *url.URL
-	CtxLimit    int
-	CompactAt   int
+	UpstreamURL       *url.URL
+	Backend           string
+	UpstreamModel     string
+	ClientModel       string
+	CtxLimit          int
+	CompactAt         int
 	Client            *http.Client
 	StreamClient      *http.Client
 	Proxy             *httputil.ReverseProxy
@@ -169,13 +171,14 @@ func New(upstreamBaseURL string, ctxLimit, compactAt int) (*Guard, error) {
 		Timeout:   10 * time.Second,
 	}
 	if ctxLimit <= 0 {
-		ctxLimit = 70000
+		ctxLimit = 80000
 	}
 	stats := NewStats("Qwen 4 - 35B", compactAt)
 	stats.SetCtx(ctxLimit)
 	slotCtx, slotCancel := context.WithCancel(context.Background())
 	g := &Guard{
 		UpstreamURL:       u,
+		ClientModel:       "Qwen 4 - 35B",
 		CtxLimit:          ctxLimit,
 		CompactAt:         compactAt,
 		Client:            client,
@@ -316,11 +319,27 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isDashboard := r.URL.Path == "/dashboard" || strings.HasPrefix(r.URL.Path, "/dashboard/")
-	if g.APIKey != "" && !isDashboard {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		const prefix = "Bearer "
-		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) ||
-			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[len(prefix):])), []byte(g.APIKey)) != 1 {
+	if g.APIKey != "" {
+		if isDashboard {
+			if !g.dashboardCookieValid(r) && !g.bearerValid(r) {
+				// One-time bootstrap: /dashboard?key=<api-key> mints a session cookie and
+				// redirects to a clean URL so the key does not linger in history/referrers.
+				if key := r.URL.Query().Get("key"); key != "" && g.dashboardKeyValid(key) {
+					http.SetCookie(w, &http.Cookie{
+						Name:     dashboardCookieName,
+						Value:    g.dashboardSessionToken(),
+						Path:     "/",
+						MaxAge:   dashboardCookieMaxAge,
+						HttpOnly: true,
+						SameSite: http.SameSiteStrictMode,
+					})
+					http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+					return
+				}
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		} else if !g.bearerValid(r) && !g.dashboardCookieValid(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -363,6 +382,9 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.URL.Path == "/mcp":
 		g.handleMCP(w, r)
+		return
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && (g.UpstreamModel != "" || g.Backend == "strata"):
+		g.handleModelsAliased(w, r)
 		return
 	}
 
@@ -423,6 +445,12 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						g.handleCloudEscalate(w, r, body)
 						return
 					}
+					if g.UpstreamModel != "" {
+						reqModel, _ := body["model"].(string)
+						if mapped := g.ResolveUpstreamModel(reqModel); mapped != "" && mapped != reqModel {
+							body["model"] = mapped
+						}
+					}
 					if updated, err := json.Marshal(body); err == nil {
 						raw = updated
 					}
@@ -430,9 +458,20 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						releaseSlot := g.BeginSlotSession(meta.SessionID)
 						defer releaseSlot()
 					}
-				} else if g.Stats != nil {
-					model, _ := body["model"].(string)
-					g.Stats.RecordRequest(model, 0)
+				} else {
+					if g.Stats != nil {
+						model, _ := body["model"].(string)
+						g.Stats.RecordRequest(model, 0)
+					}
+					if g.UpstreamModel != "" {
+						reqModel, _ := body["model"].(string)
+						if mapped := g.ResolveUpstreamModel(reqModel); mapped != "" && mapped != reqModel {
+							body["model"] = mapped
+							if updated, err := json.Marshal(body); err == nil {
+								raw = updated
+							}
+						}
+					}
 				}
 			}
 			if isStream {
@@ -465,6 +504,108 @@ func IsQwen4Model(modelName string) bool {
 		return true
 	}
 	return norm == "qwen 4 - 35b" || strings.HasPrefix(norm, "qwen 4") || strings.HasPrefix(norm, "qwen4")
+}
+
+// modelContextLimits maps router model IDs to the context window their llama-server is launched with.
+// Source of truth: ~/.cache/qwen4-router/models.ini (Qwen 4 = 70000, the other three = 102400).
+var modelContextLimits = map[string]int{
+	"Qwen 4 - 35B":   80000,
+	"Spark X - 4B":   102400,
+	"MiniCPM - 2B":   102400,
+	"LFM 2.5 - 1.7B": 102400,
+}
+
+// defaultCtxLimit is the shipped Qwen 4 context window (config.go CTX default).
+const defaultCtxLimit = 80000
+
+// AliasClientModel maps an upstream model ID (e.g. PolyStrata's "qwen4-35b-a3b-ud-q3_k_xl")
+// back to the canonical client-facing model name ("Qwen 4 - 35B").
+func (g *Guard) AliasClientModel(id string) string {
+	client := "Qwen 4 - 35B"
+	if g != nil && strings.TrimSpace(g.ClientModel) != "" {
+		client = g.ClientModel
+	}
+	trimmed := strings.TrimSpace(id)
+	if g != nil && g.UpstreamModel != "" && strings.EqualFold(trimmed, g.UpstreamModel) {
+		return client
+	}
+	if g != nil && g.Backend == "strata" && IsQwen4Model(trimmed) {
+		return client
+	}
+	return id
+}
+
+// ResolveUpstreamModel maps a client-facing model name (e.g. "Qwen 4 - 35B")
+// to the upstream backend's model ID when UpstreamModel is configured.
+func (g *Guard) ResolveUpstreamModel(reqModel string) string {
+	if g == nil || g.UpstreamModel == "" {
+		return reqModel
+	}
+	trimmed := strings.TrimSpace(reqModel)
+	if trimmed == "" || IsQwen4Model(trimmed) || (g.ClientModel != "" && strings.EqualFold(trimmed, g.ClientModel)) {
+		return g.UpstreamModel
+	}
+	return reqModel
+}
+
+func (g *Guard) handleModelsAliased(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimRight(g.UpstreamURL.String(), "/") + "/v1/models"
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	if err != nil {
+		http.Error(w, "upstream models request failed", http.StatusBadGateway)
+		return
+	}
+	resp, err := g.Client.Do(req)
+	if err != nil {
+		http.Error(w, "upstream models unreachable", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		http.Error(w, "failed reading upstream models", http.StatusBadGateway)
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+		return
+	}
+	if list, ok := doc["data"].([]any); ok {
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if id, ok := m["id"].(string); ok {
+					m["id"] = g.AliasClientModel(id)
+				}
+			}
+		}
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		out = raw
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(out)
+}
+
+// ContextLimitFor returns the context window for model. An explicitly configured
+// non-default global limit applies uniformly; with the shipped default the per-model
+// windows above mirror what models.ini actually launches.
+func (g *Guard) ContextLimitFor(model string) int {
+	if g.CtxLimit != defaultCtxLimit {
+		return g.CtxLimit
+	}
+	if n, ok := modelContextLimits[strings.TrimSpace(model)]; ok {
+		return n
+	}
+	return g.CtxLimit
 }
 
 // EstimateTokens estimates token count using len(json)/3.8.
@@ -1206,7 +1347,7 @@ func (g *Guard) applyRulesWithHeaders(ctx context.Context, headers http.Header, 
 		body["reasoning_effort"] = "xhigh"
 	}
 
-	avail := g.CtxLimit - est - 512
+	avail := g.ContextLimitFor(model) - est - 512
 	if avail < 512 {
 		avail = 512
 	}

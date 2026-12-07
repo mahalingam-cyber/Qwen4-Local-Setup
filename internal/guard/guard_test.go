@@ -955,14 +955,26 @@ func TestGuard_APIKeyAuth(t *testing.T) {
 		t.Fatalf("expected 200 with valid Bearer token, got %d", resp.StatusCode)
 	}
 
-	// Dashboard remains accessible without Bearer token
+	// Dashboard is gated too: without credentials it must not be served.
 	dResp, err := http.Get(gs.URL + "/dashboard")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = dResp.Body.Close()
+	if dResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /dashboard, got %d", dResp.StatusCode)
+	}
+
+	// ...and is served with the Bearer token.
+	dReq, _ := http.NewRequest(http.MethodGet, gs.URL+"/dashboard", nil)
+	dReq.Header.Set("Authorization", "Bearer secret-test-key")
+	dResp, err = http.DefaultClient.Do(dReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dResp.Body.Close()
 	if dResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /dashboard, got %d", dResp.StatusCode)
+		t.Fatalf("expected 200 on authenticated /dashboard, got %d", dResp.StatusCode)
 	}
 }
 
@@ -1048,5 +1060,59 @@ func TestGuard_SSEMidStreamEOFEmitsDone(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "data: [DONE]\n\n") {
 		t.Fatalf("expected fallback data: [DONE] on mid-stream EOF, got %q", string(raw))
+	}
+}
+
+func TestGuard_StrataModelAliasing(t *testing.T) {
+	var seenModel string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen4-35b-a3b-ud-q3_k_xl","object":"model","status":{"value":"loaded"},"max_model_len":80000}]}`))
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			seenModel, _ = req["model"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	g, err := New(up.URL, 80000, 40000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Backend = "strata"
+	g.UpstreamModel = "qwen4-35b-a3b-ud-q3_k_xl"
+	g.ClientModel = "Qwen 4 - 35B"
+	defer g.Close()
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+
+	resp, err := http.Get(gs.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(modelsBody), `"id":"Qwen 4 - 35B"`) {
+		t.Fatalf("expected /v1/models to alias upstream model to Qwen 4 - 35B, got %s", string(modelsBody))
+	}
+
+	st, _ := postJSON(t, gs.URL+"/v1/chat/completions", map[string]any{
+		"model":    "Qwen 4 - 35B",
+		"stream":   false,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200, got %d", st)
+	}
+	if seenModel != "qwen4-35b-a3b-ud-q3_k_xl" {
+		t.Fatalf("expected upstream model qwen4-35b-a3b-ud-q3_k_xl, got %q", seenModel)
 	}
 }

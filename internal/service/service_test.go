@@ -18,6 +18,11 @@ func TestRenderUnit(t *testing.T) {
 		"Restart=always",
 		"RestartSec=3",
 		"WantedBy=default.target",
+		// Ordering must pull the network target in, not just wait for it when present.
+		"Wants=network-online.target",
+		// Baseline process hardening for the proxy and its llama-server child.
+		"NoNewPrivileges=true",
+		"PrivateTmp=true",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("unit missing %q:\n%s", want, unit)

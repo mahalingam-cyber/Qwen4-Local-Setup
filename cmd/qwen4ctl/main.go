@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -184,7 +188,115 @@ func routerArgs(cfg config.Config, listenPort int) []string {
 	return args
 }
 
+func isStrataBackend(cfg config.Config) bool {
+	return !strings.EqualFold(strings.TrimSpace(cfg.Backend), "llamacpp")
+}
+
+func strataConfigPath(cfg config.Config) string {
+	slug := strings.ToLower(strings.TrimSpace(cfg.StrataModel))
+	if slug == "" {
+		slug = "ud-q3_k_xl"
+	}
+	return filepath.Join(cfg.StrataDir, "strata-qwen4-"+slug+".json")
+}
+
+func readStrataConfigMeta(cfgPath string) (modelName string, maxCtx int, hasVision bool, ok bool) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return "", 0, false, false
+	}
+	var doc struct {
+		ModelName string         `json:"model_name"`
+		Args      []string       `json:"args"`
+		Vision    map[string]any `json:"vision"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", 0, false, false
+	}
+	for i := 0; i+1 < len(doc.Args); i++ {
+		if doc.Args[i] == "--max-context" {
+			maxCtx, _ = strconv.Atoi(doc.Args[i+1])
+		}
+	}
+	return doc.ModelName, maxCtx, len(doc.Vision) > 0, true
+}
+
+func prepareStrata(cfg *config.Config, doCleanup bool) (string, error) {
+	if _, err := os.Stat(cfg.StrataPython); err != nil {
+		return "", fmt.Errorf("PolyStrata python not found at %s (set QWEN4_STRATA_DIR / QWEN4_STRATA_PYTHON)", cfg.StrataPython)
+	}
+	serverPy := filepath.Join(cfg.StrataDir, "serve", "server.py")
+	if _, err := os.Stat(serverPy); err != nil {
+		return "", fmt.Errorf("PolyStrata serve/server.py not found at %s", serverPy)
+	}
+	if doCleanup {
+		for _, msg := range hardware.CleanupHeavyProcs(cfg.Port, cfg.ConfirmKill) {
+			fmt.Printf("[qwen4ctl] %s\n", msg)
+		}
+	}
+	for _, msg := range hardware.PerfTune() {
+		fmt.Printf("[qwen4ctl] %s\n", msg)
+	}
+
+	cfgPath := strataConfigPath(*cfg)
+	modelName, maxCtx, hasVision, ok := readStrataConfigMeta(cfgPath)
+	if !ok || maxCtx != cfg.Ctx || hasVision != cfg.Vision {
+		visionFlag := "no"
+		if cfg.Vision {
+			visionFlag = "yes"
+		}
+		setupPy := filepath.Join(cfg.StrataDir, "setup.py")
+		fmt.Printf("[qwen4ctl] Configuring PolyStrata (%s, ctx=%d, vision=%s)...\n", cfg.StrataModel, cfg.Ctx, visionFlag)
+		setupCmd := exec.Command(
+			cfg.StrataPython, setupPy,
+			"--family", "qwen4",
+			"--model", cfg.StrataModel,
+			"--context", strconv.Itoa(cfg.Ctx),
+			"--vision", visionFlag,
+			"--host", cfg.Host,
+			"--port", strconv.Itoa(cfg.UpstreamPort),
+			"--yes", "--no-start",
+		)
+		setupCmd.Dir = cfg.StrataDir
+		setupCmd.Stdout = os.Stdout
+		setupCmd.Stderr = os.Stderr
+		if err := setupCmd.Run(); err != nil {
+			return "", fmt.Errorf("PolyStrata setup.py failed: %w", err)
+		}
+		modelName, _, _, _ = readStrataConfigMeta(cfgPath)
+	}
+	if modelName == "" {
+		modelName = "qwen4-35b-a3b-" + strings.ToLower(cfg.StrataModel)
+	}
+	if gpu, err := hardware.QueryGPU(); err == nil {
+		fmt.Printf("[qwen4ctl] GPU: %s | free=%d/%d MiB | Backend=PolyStrata (%s) | CTX=%d\n",
+			gpu.Name, gpu.FreeVRAMMiB, gpu.TotalVRAMMiB, cfg.StrataModel, cfg.Ctx)
+	}
+	return modelName, nil
+}
+
+func strataArgs(cfg config.Config, cfgPath string, listenPort int) []string {
+	return []string{
+		filepath.Join(cfg.StrataDir, "serve", "server.py"),
+		"--engine", "strata",
+		"--config", cfgPath,
+		"--host", cfg.Host,
+		"--port", strconv.Itoa(listenPort),
+	}
+}
+
 func cmdProbe(cfg config.Config) error {
+	if isStrataBackend(cfg) {
+		upstreamModel, err := prepareStrata(&cfg, false)
+		if err != nil {
+			return err
+		}
+		cfgPath := strataConfigPath(cfg)
+		fmt.Printf("[qwen4ctl] Backend: PolyStrata (%s, upstream_model=%s)\n", cfgPath, upstreamModel)
+		args := strataArgs(cfg, cfgPath, cfg.UpstreamPort)
+		fmt.Printf("%s %s\n", cfg.StrataPython, strings.Join(args, " "))
+		return nil
+	}
 	extras, err := prepare(&cfg, false)
 	if err != nil {
 		return err
@@ -209,20 +321,35 @@ func cmdSyscheck(cfg config.Config) error {
 }
 
 func cmdRun(cfg config.Config) error {
-	if _, err := prepare(&cfg, true); err != nil {
-		return err
-	}
-
 	listenPort := cfg.Port
 	if cfg.Guard {
 		listenPort = cfg.UpstreamPort
 	}
-	args := routerArgs(cfg, listenPort)
-	fmt.Printf("[qwen4ctl] Starting llama-server router on http://%s:%d\n", cfg.Host, listenPort)
 
-	cmd := exec.Command(cfg.Bin, args...)
-	if os.Getenv("LLAMA_MOE_CACHE_DIRECT_IO") == "" {
-		cmd.Env = append(os.Environ(), "LLAMA_MOE_CACHE_DIRECT_IO=1")
+	var cmd *exec.Cmd
+	var upstreamModel string
+	strataMode := isStrataBackend(cfg)
+	if strataMode {
+		var err error
+		upstreamModel, err = prepareStrata(&cfg, true)
+		if err != nil {
+			return err
+		}
+		args := strataArgs(cfg, strataConfigPath(cfg), listenPort)
+		fmt.Printf("[qwen4ctl] Starting PolyStrata (%s) on http://%s:%d\n", cfg.StrataModel, cfg.Host, listenPort)
+		cmd = exec.Command(cfg.StrataPython, args...)
+		cmd.Dir = cfg.StrataDir
+		cmd.Env = append(os.Environ(), "NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1")
+	} else {
+		if _, err := prepare(&cfg, true); err != nil {
+			return err
+		}
+		args := routerArgs(cfg, listenPort)
+		fmt.Printf("[qwen4ctl] Starting llama-server router on http://%s:%d\n", cfg.Host, listenPort)
+		cmd = exec.Command(cfg.Bin, args...)
+		if os.Getenv("LLAMA_MOE_CACHE_DIRECT_IO") == "" {
+			cmd.Env = append(os.Environ(), "LLAMA_MOE_CACHE_DIRECT_IO=1")
+		}
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -280,10 +407,13 @@ func cmdRun(cfg config.Config) error {
 		}
 		resp, err := client.Get(healthURL)
 		if err == nil {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				ready = true
-				break
+				if !strataMode || strings.Contains(string(bodyBytes), `"loaded": true`) || strings.Contains(string(bodyBytes), `"loaded":true`) {
+					ready = true
+					break
+				}
 			}
 		}
 		select {
@@ -313,6 +443,19 @@ func cmdRun(cfg config.Config) error {
 	g.CodeIndexMCPURL = cfg.CodeIndexMCPURL
 	g.LoopbackOnly = guard.IsLoopbackHost(cfg.Host)
 	g.SlotSaveDir = cfg.SlotSaveDir
+	if strataMode {
+		g.Backend = "strata"
+		g.UpstreamModel = upstreamModel
+		g.ClientModel = cfg.ModelName
+		if g.Stats != nil {
+			g.Stats.SetBackend("strata", fmt.Sprintf("PolyStrata · %s", cfg.StrataModel))
+		}
+	} else {
+		g.Backend = "llamacpp"
+		if g.Stats != nil {
+			g.Stats.SetBackend("llamacpp", "llama.cpp")
+		}
+	}
 	defer g.Close()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
@@ -322,12 +465,26 @@ func cmdRun(cfg config.Config) error {
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
+	webUIPort := 4029
+	if raw := strings.TrimSpace(os.Getenv("WEBUI_PORT")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			webUIPort = v
+		}
+	}
+	webUIAddr := fmt.Sprintf("%s:%d", cfg.Host, webUIPort)
+	webUISrv := &http.Server{
+		Addr:              webUIAddr,
+		Handler:           newWebUIHandler(addr, cfg.APIKey),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+
 	shutdownDone := make(chan error, 1)
 	var shutdownOnce sync.Once
 	triggerShutdown := func(exitErr error, stopChild bool) {
 		shutdownOnce.Do(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			_ = webUISrv.Shutdown(ctx)
 			_ = srv.Shutdown(ctx)
 			if stopChild {
 				stopLlama()
@@ -351,6 +508,13 @@ func cmdRun(cfg config.Config) error {
 		}
 	}()
 
+	go func() {
+		fmt.Printf("[qwen4ctl] Llama Chat WebUI proxy listening on http://%s -> http://%s\n", webUIAddr, addr)
+		if err := webUISrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "[qwen4ctl] webui proxy warning (%s): %v\n", webUIAddr, err)
+		}
+	}()
+
 	fmt.Printf("[qwen4ctl] Guard proxy listening on http://%s -> %s (ctx=%d, compact_at=%d)\n",
 		addr, upstreamBase, cfg.Ctx, cfg.GuardCompactAt)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -358,6 +522,30 @@ func cmdRun(cfg config.Config) error {
 		return <-shutdownDone
 	}
 	return <-shutdownDone
+}
+
+func newWebUIHandler(guardAddr, apiKey string) http.Handler {
+	target, _ := url.Parse("http://" + guardAddr)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.Transport = &http.Transport{Proxy: nil}
+	rp.FlushInterval = -1
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Host = target.Host
+		req.Header.Del("Origin")
+		if apiKey != "" && req.Header.Get("Authorization") == "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dashboard" || strings.HasPrefix(r.URL.Path, "/dashboard/") ||
+			strings.HasPrefix(r.URL.Path, "/api/guard/") || r.URL.Path == "/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	})
 }
 
 func cmdMemory(args []string) error {
@@ -446,6 +634,9 @@ func cmdStatus(cfg config.Config) error {
 	fmt.Printf("Guard:   %s | compact_at=%d | requests=%d | uptime=%ds\n",
 		guardState, st.Guard.CompactAt, st.Guard.TotalRequests, st.Guard.UptimeSeconds)
 	fmt.Printf("Model:   %s\n", st.Guard.ActiveModel)
+	if st.Guard.BackendDetail != "" {
+		fmt.Printf("Backend: %s\n", st.Guard.BackendDetail)
+	}
 	fmt.Printf("TPS:     live=%.1f | last=%.1f | peak=%.1f tok/s | PP=%.0f | TTFT=%.0f ms\n",
 		liveTPS, st.Guard.LastDecodeTPS, st.Guard.PeakDecodeTPS, st.Guard.LastPromptTPS, st.Guard.LastTTFTMs)
 	fmt.Printf("Context: active=%d / %d tokens | last=%d tokens\n",

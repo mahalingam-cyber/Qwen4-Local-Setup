@@ -22,7 +22,19 @@ Running a 35B MoE (`UD-IQ3_XXS`) model on an 8 GB VRAM / single-channel DDR5 lap
 
 ---
 
-## Verified 70K & 100K Throughput & Latency (`./qwen4ctl api-bench`)
+### `v6.0.0` PolyStrata (`UD-Q3_K_XL` + Vision, `80K` Context, `40K` Sticky Epoch Compaction)
+
+Measured on the same 8 GB RTX 5050 Laptop (`sm_120`, Battery · Performance) with `QWEN4_BACKEND=strata` (PolyStrata `v0.1.66` + `strata-poly` + `strata-vision` on `127.0.0.1:4027`) behind `qwen4ctl` (`127.0.0.1:4026`):
+
+| Run | Context | Prompt | TTFT | PP (est. tok/s) | TG (SSE chunks/s) | VRAM Used |
+|---|---:|---:|---:|---:|---|---:|
+| **`v6.0.0` (`80K`, PolyStrata `UD-Q3_K_XL` + Vision)** | **80K** | 4K | **0.05s–0.06s** (warm) | **61,610–78,498** (warm) | **median `38.61`, peak `40.76`** | **7,200–7,236 MiB** |
+
+- **Automated Eval (`./qwen4ctl eval --suite fast`):** Coding Pass `100.0% (6/6)`, BSRR `100.0% (5/5, max 1.57 ms)`, Security Gate `3/3 (403/415/200)`, Median TPS `45.3 tok/s`.
+
+---
+
+## Verified 70K & 100K Throughput & Latency (`llama.cpp` Fallback)
 
 > **Methodology:** `./qwen4ctl api-bench` runs 1 warm-up turn followed by 5 measured 4K-prompt streaming turns and logs streaming SSE chunk throughput (`(chunks - 1) / decode_s`) alongside `nvidia-smi` telemetry.
 

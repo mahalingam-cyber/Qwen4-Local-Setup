@@ -9,6 +9,8 @@ export interface StatsSnapshot {
   uptime_seconds: number;
   guard_enabled: boolean;
   active_model: string;
+  backend?: string;
+  backend_detail?: string;
   compact_at: number;
   ctx: number;
   runtime_state: string;

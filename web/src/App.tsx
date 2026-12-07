@@ -265,12 +265,14 @@ export default function App() {
   const [tab, setTab] = useState<TabId>("telemetry");
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
   const [hist, setHist] = useState<HistPoint[]>([]);
   const [hoverIdx, setHoverIdx] = useState<number>(-1);
   const [pingText, setPingText] = useState("");
   const [pingBusy, setPingBusy] = useState(false);
 
-  const [compactInput, setCompactInput] = useState(30000);
+  const [compactInput, setCompactInput] = useState(40000);
   const [switchStatus, setSwitchStatus] = useState("");
   const [evFilter, setEvFilter] = useState("all");
 
@@ -318,12 +320,28 @@ export default function App() {
       fallbackTimer = window.setInterval(async () => {
         try {
           const r = await fetch("/api/guard/status", { cache: "no-store" });
+          if (r.status === 401) {
+            setLocked(true);
+            stopFallback();
+            return;
+          }
           if (r.ok) ingest((await r.json()) as StatusResponse);
         } catch {
           // ignore
         }
       }, 2000);
     };
+
+    // Probe once on mount so an API-key-protected guard shows the unlock form
+    // instead of a permanently empty dashboard.
+    void (async () => {
+      try {
+        const r = await fetch("/api/guard/status", { cache: "no-store" });
+        if (r.status === 401) setLocked(true);
+      } catch {
+        // ignore
+      }
+    })();
 
     const ingest = (d: StatusResponse) => {
       setStatus(d);
@@ -654,6 +672,13 @@ export default function App() {
     }
   };
 
+  const unlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!keyInput.trim()) return;
+    // The server mints an HttpOnly session cookie from ?key= and redirects to /dashboard.
+    window.location.replace(`/dashboard?key=${encodeURIComponent(keyInput.trim())}`);
+  };
+
   const g = status?.guard;
   const gpu = status?.gpu;
   const mem = status?.memory;
@@ -676,13 +701,48 @@ export default function App() {
   const vPct = (vUsed / vTotal) * 100;
   const pLim = gpu?.power_limit_w && gpu.power_limit_w > 0 ? gpu.power_limit_w : 55;
   const tempC = gpu?.temp_c || 0;
-  const ctxLimit = g?.ctx && g.ctx > 0 ? g.ctx : 70000;
+  const ctxLimit = g?.ctx && g.ctx > 0 ? g.ctx : 80000;
   const modelMap = Object.fromEntries((status?.models || []).map((m) => [m.id, m.status]));
   const events = (g?.events || []).filter((e) => evFilter === "all" || e.type === evFilter).slice().reverse();
 
   const trackColor = theme.isDark ? "rgba(255,255,255,0.1)" : "rgba(15,23,42,0.08)";
   const vramColor = vPct > 95 ? "#e11d48" : vPct > 85 ? "#f59e0b" : theme.accent;
   const tempColor = tempC > 85 ? "#e11d48" : tempC > 75 ? "#f59e0b" : theme.accent;
+
+  if (locked) {
+    return (
+      <div
+        className="flex min-h-screen w-full items-center justify-center p-4"
+        style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
+      >
+        <form onSubmit={unlock} className="theme-card flex w-full max-w-sm flex-col gap-3 p-6">
+          <div className="flex items-center gap-2">
+            <Shield className="h-4 w-4" style={{ color: "var(--accent)" }} />
+            <h1 className="text-sm font-bold">qwen4ctl dashboard is locked</h1>
+          </div>
+          <p className="text-xs" style={{ color: "var(--muted)" }}>
+            This guard requires QWEN4_API_KEY. Enter it once; the server keeps the session in an HttpOnly cookie.
+          </p>
+          <input
+            type="password"
+            autoFocus
+            value={keyInput}
+            onChange={(e) => setKeyInput(e.target.value)}
+            placeholder="API key"
+            className="theme-surface w-full p-2.5 font-mono text-sm focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!keyInput.trim()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+          >
+            Unlock
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen w-full p-4 md:p-6 flex flex-col gap-4" style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}>
@@ -698,7 +758,10 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-bold tracking-tight">qwen4ctl</h1>
               <span className="theme-surface px-1.5 py-0.5 font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                v5.1.4
+                v6.0.0
+              </span>
+              <span className="theme-surface px-2 py-0.5 font-mono text-[10px] font-semibold" style={{ color: "var(--accent)" }}>
+                {g?.backend_detail || "PolyStrata · UD-Q3_K_XL"}
               </span>
               <span
                 className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide"

@@ -239,7 +239,8 @@ func LlamaServerVRAMMiB() int {
 		if len(parts) < 2 {
 			continue
 		}
-		if strings.Contains(strings.ToLower(parts[0]), "llama-server") {
+		lower := strings.ToLower(parts[0])
+		if strings.Contains(lower, "llama-server") || strings.Contains(lower, "strata-poly") || strings.Contains(lower, "strata-vision") {
 			if mem, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
 				total += mem
 			}
@@ -310,7 +311,7 @@ func CleanupHeavyProcs(port int, confirmKill bool) []string {
 				continue
 			}
 			lower := strings.ToLower(pname)
-			if strings.Contains(lower, "llama-server") || strings.Contains(lower, "ollama") || strings.Contains(lower, "vllm") {
+			if strings.Contains(lower, "llama-server") || strings.Contains(lower, "strata-poly") || strings.Contains(lower, "strata-vision") || strings.Contains(lower, "ollama") || strings.Contains(lower, "vllm") {
 				logs = append(logs, fmt.Sprintf("Stopping GPU inference process %s (pid=%d, %d MiB)", pname, pid, memMiB))
 				killPIDGracefully(pid)
 			} else if memMiB > 500 && confirmKill {
@@ -320,10 +321,18 @@ func CleanupHeavyProcs(port int, confirmKill bool) []string {
 		}
 	}
 
-	if out, err := exec.Command("pgrep", "-x", "llama-server|ollama|vllm").Output(); err == nil {
+	if out, err := exec.Command("pgrep", "-x", "llama-server|ollama|vllm|strata-poly|strata-vision").Output(); err == nil {
 		for _, line := range strings.Fields(string(out)) {
 			if pid, err := strconv.Atoi(line); err == nil {
 				logs = append(logs, fmt.Sprintf("Stopping lingering inference daemon pid=%d", pid))
+				killPIDGracefully(pid)
+			}
+		}
+	}
+	if out, err := exec.Command("pgrep", "-f", "serve/server\\.py.*--engine[= ]strata").Output(); err == nil {
+		for _, line := range strings.Fields(string(out)) {
+			if pid, err := strconv.Atoi(line); err == nil {
+				logs = append(logs, fmt.Sprintf("Stopping lingering PolyStrata server pid=%d", pid))
 				killPIDGracefully(pid)
 			}
 		}

@@ -26,7 +26,7 @@ func TestBuildModelsINI_OnlyQwen4(t *testing.T) {
 	for _, want := range []string{
 		"[Qwen 4 - 35B]",
 		"load-on-startup = true",
-		"ctx-size = 70000",
+		"ctx-size = 80000",
 		"ctx-checkpoints = 2",
 		"moe-cache-mib = 3600",
 		"moe-cache-cpu-share = 0.98",

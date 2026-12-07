@@ -62,8 +62,8 @@ func TestParseNvidiaSMIAndClamp(t *testing.T) {
 	if cfg.MoECacheMiB != 3600 {
 		t.Fatalf("expected default MoECacheMiB=3600, got %d", cfg.MoECacheMiB)
 	}
-	if cfg.Ctx != 70000 {
-		t.Fatalf("expected default Ctx=70000, got %d", cfg.Ctx)
+	if cfg.Ctx != 80000 {
+		t.Fatalf("expected default Ctx=80000, got %d", cfg.Ctx)
 	}
 	cfg.Ctx = 65000
 	cfg.KVTypeK = "q8_0"
@@ -78,11 +78,11 @@ func TestParseNvidiaSMIAndClamp(t *testing.T) {
 		t.Fatalf("unexpected clamped value: %d (maxAllowed=%d, want 3791)", cfg.MoECacheMiB, maxAllowed)
 	}
 
-	// Verify default 70K context allows MoECacheMiB=3600 unclamped at 7664 MiB free VRAM (maxAllowed=3747)
-	cfg70 := config.DefaultConfig()
-	clamped70, max70 := ClampMoECacheMiB(&cfg70, 7664)
-	if clamped70 || max70 != 3747 || cfg70.MoECacheMiB != 3600 {
-		t.Fatalf("expected 70K default to keep 3600 unclamped (max=3747), got clamped=%v max=%d val=%d", clamped70, max70, cfg70.MoECacheMiB)
+	// Verify default 80K context allows MoECacheMiB=3600 unclamped at 7664 MiB free VRAM (maxAllowed=3662)
+	cfg80 := config.DefaultConfig()
+	clamped80, max80 := ClampMoECacheMiB(&cfg80, 7664)
+	if clamped80 || max80 != 3662 || cfg80.MoECacheMiB != 3600 {
+		t.Fatalf("expected 80K default to keep 3600 unclamped (max=3662), got clamped=%v max=%d val=%d", clamped80, max80, cfg80.MoECacheMiB)
 	}
 }
 
@@ -112,8 +112,8 @@ func TestResolveMMProj_DefaultVisionAndOptOut(t *testing.T) {
 	if !cfg.Vision {
 		t.Fatalf("expected Vision to default to true")
 	}
-	if cfg.GuardCompactAt != 30000 {
-		t.Fatalf("expected GuardCompactAt default 30000, got %d", cfg.GuardCompactAt)
+	if cfg.GuardCompactAt != 40000 {
+		t.Fatalf("expected GuardCompactAt default 40000, got %d", cfg.GuardCompactAt)
 	}
 	if got := ResolveMMProj(&cfg); got != mm {
 		t.Fatalf("expected %q when Vision=true, got %q", mm, got)

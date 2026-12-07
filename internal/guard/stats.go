@@ -35,6 +35,8 @@ type Stats struct {
 	startedAt         time.Time
 	guardEnabled      bool
 	activeModel       string
+	backend           string
+	backendDetail     string
 	compactAt          int
 	ctx                int
 	lastPromptTokens   int
@@ -85,6 +87,8 @@ type StatsSnapshot struct {
 	UptimeSeconds     int64        `json:"uptime_seconds"`
 	GuardEnabled      bool         `json:"guard_enabled"`
 	ActiveModel       string       `json:"active_model"`
+	Backend           string       `json:"backend,omitempty"`
+	BackendDetail     string       `json:"backend_detail,omitempty"`
 	CompactAt          int          `json:"compact_at"`
 	Ctx                int          `json:"ctx"`
 	RuntimeState       string       `json:"runtime_state"`
@@ -117,7 +121,7 @@ func NewStats(activeModel string, compactAt int) *Stats {
 		guardEnabled: true,
 		activeModel:  activeModel,
 		compactAt:    clampCompactAt(compactAt),
-		ctx:          70000,
+		ctx:          80000,
 		activePhase:  "idle",
 		events:       make([]GuardEvent, 0, maxGuardEvents),
 		prevPerCore:  make(map[int]cpuSample),
@@ -136,6 +140,27 @@ func (s *Stats) SetCtx(ctx int) {
 	s.mu.Lock()
 	s.ctx = ctx
 	s.mu.Unlock()
+}
+
+// SetBackend records the active inference backend and display detail (e.g. "strata", "PolyStrata · UD-Q3_K_XL").
+func (s *Stats) SetBackend(backend, detail string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.backend = strings.TrimSpace(backend)
+	s.backendDetail = strings.TrimSpace(detail)
+	s.mu.Unlock()
+}
+
+// ActiveRequestCount returns the current number of active in-flight requests.
+func (s *Stats) ActiveRequestCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeRequests
 }
 
 func clampCompactAt(v int) int {
@@ -456,6 +481,8 @@ func (s *Stats) snapshotLocked() StatsSnapshot {
 		UptimeSeconds:      int64(time.Since(s.startedAt).Seconds()),
 		GuardEnabled:       s.guardEnabled,
 		ActiveModel:        s.activeModel,
+		Backend:            s.backend,
+		BackendDetail:      s.backendDetail,
 		CompactAt:          s.compactAt,
 		Ctx:                s.ctx,
 		ActiveRequests:     s.activeRequests,
@@ -810,6 +837,35 @@ func (g *Guard) fetchLlamaMetrics(ctx context.Context, target string) LlamaMetri
 		return LlamaMetrics{Available: false}
 	}
 	text := string(body)
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		var pm struct {
+			Live struct {
+				State           string   `json:"state"`
+				TokS            *float64 `json:"tok_s"`
+				TokSMean        *float64 `json:"tok_s_mean"`
+				PrefillTokSMean *float64 `json:"prefill_tok_s_mean"`
+			} `json:"live"`
+		}
+		if err := json.Unmarshal(body, &pm); err == nil {
+			var predTPS, promptTPS float64
+			active := g.Stats != nil && g.Stats.ActiveRequestCount() > 0
+			if active && !strings.EqualFold(pm.Live.State, "idle") {
+				if pm.Live.TokS != nil && *pm.Live.TokS > 0 {
+					predTPS = *pm.Live.TokS
+				} else if pm.Live.TokSMean != nil && *pm.Live.TokSMean > 0 {
+					predTPS = *pm.Live.TokSMean
+				}
+				if pm.Live.PrefillTokSMean != nil && *pm.Live.PrefillTokSMean > 0 {
+					promptTPS = *pm.Live.PrefillTokSMean
+				}
+			}
+			return LlamaMetrics{
+				Available:    true,
+				PredictedTPS: predTPS,
+				PromptTPS:    promptTPS,
+			}
+		}
+	}
 	rawPredTPS := parsePromValue(text, "llamacpp:predicted_tokens_seconds")
 	rawPromptTPS := parsePromValue(text, "llamacpp:prompt_tokens_seconds")
 	predTotal := parsePromValue(text, "llamacpp:tokens_predicted_total")
@@ -995,7 +1051,8 @@ func (g *Guard) queryRouterModels(ctx context.Context) ([]ModelStatus, int) {
 		if st == "" {
 			st = "loaded"
 		}
-		out = append(out, ModelStatus{ID: m.ID, Status: st})
+		id := g.AliasClientModel(m.ID)
+		out = append(out, ModelStatus{ID: id, Status: st})
 		if st == "loaded" && childPort == 0 {
 			if p := extractChildPort(m.Status.Args); p > 0 {
 				childPort = p
@@ -1069,7 +1126,7 @@ func (g *Guard) buildStatusResponse(ctx context.Context) StatusResponse {
 		snap = g.Stats.Snapshot()
 		gpu, mem, cpu, power = g.Stats.TelemetrySnapshot()
 	}
-	snap.Ctx = g.CtxLimit
+	snap.Ctx = g.ContextLimitFor(snap.ActiveModel)
 	snap.RuntimeState = ComputeRuntimeState(models, snap)
 	return StatusResponse{
 		Guard:   snap,
@@ -1137,7 +1194,7 @@ func (g *Guard) getCachedStatusResponse(ctx context.Context) StatusResponse {
 	}
 	if g.Stats != nil {
 		snap := g.Stats.Snapshot()
-		snap.Ctx = g.CtxLimit
+		snap.Ctx = g.ContextLimitFor(snap.ActiveModel)
 		snap.RuntimeState = ComputeRuntimeState(cached.Models, snap)
 		cached.Guard = snap
 	}
@@ -1298,7 +1355,7 @@ func (g *Guard) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := g.Stats.SetConfig(req.GuardEnabled, req.CompactAt)
-	snap.Ctx = g.CtxLimit
+	snap.Ctx = g.ContextLimitFor(snap.ActiveModel)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snap)
 }
@@ -1314,7 +1371,7 @@ func (g *Guard) handleResetStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := g.Stats.ResetStats()
-	snap.Ctx = g.CtxLimit
+	snap.Ctx = g.ContextLimitFor(snap.ActiveModel)
 	_ = json.NewEncoder(w).Encode(snap)
 }
 

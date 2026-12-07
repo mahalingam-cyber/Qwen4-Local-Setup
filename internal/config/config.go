@@ -10,6 +10,10 @@ import (
 // Config holds all runtime paths, server ports, and Qwen4 tuning knobs.
 type Config struct {
 	HomeDir       string
+	Backend       string
+	StrataDir     string
+	StrataPython  string
+	StrataModel   string
 	LlamaRoot     string
 	LlamaBuild    string
 	Bin           string
@@ -106,17 +110,36 @@ func DefaultConfig() Config {
 	benchBin := envStr("QWEN4_BENCH", filepath.Join(filepath.Dir(bin), "llama-bench"))
 	routerDir := envStr("ROUTER_DIR", filepath.Join(home, ".cache", "qwen4-router"))
 
+	strataDir := strings.TrimSpace(os.Getenv("QWEN4_STRATA_DIR"))
+	if strataDir == "" {
+		cand := filepath.Join(home, "PolyStrata", "terminal")
+		if _, err := os.Stat(filepath.Join(cand, "serve", "server.py")); err == nil {
+			strataDir = cand
+		} else {
+			strataDir = filepath.Join(home, "PolyStrata")
+		}
+	} else if _, err := os.Stat(filepath.Join(strataDir, "terminal", "serve", "server.py")); err == nil {
+		strataDir = filepath.Join(strataDir, "terminal")
+	}
+	strataPython := envStr("QWEN4_STRATA_PYTHON", filepath.Join(strataDir, ".venv", "bin", "python"))
+	strataModel := envStr("QWEN4_STRATA_MODEL", "UD-Q3_K_XL")
+	backend := strings.ToLower(envStr("QWEN4_BACKEND", "strata"))
+
 	temp := envStr("TEMP", "0.6")
 	if _, err := strconv.ParseFloat(temp, 64); err != nil {
 		temp = envStr("QWEN4_TEMP", "0.6")
 	}
 
-	compactAt := envInt("COMPACT_AT", 30000)
-	ctx := envInt("CTX", 70000)
+	compactAt := envInt("COMPACT_AT", 40000)
+	ctx := envInt("CTX", 80000)
 	guardCtx := envInt("GUARD_CTX", ctx)
 
 	return Config{
 		HomeDir:        home,
+		Backend:        backend,
+		StrataDir:      strataDir,
+		StrataPython:   strataPython,
+		StrataModel:    strataModel,
 		LlamaRoot:      llamaRoot,
 		LlamaBuild:     llamaBuild,
 		Bin:            bin,
